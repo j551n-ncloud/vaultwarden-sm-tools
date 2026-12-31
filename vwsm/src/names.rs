@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use icu_properties::{
     CodePointMapData, CodePointSetData,
     props::{GeneralCategory, VariationSelector},
@@ -102,6 +103,72 @@ pub fn check_variable_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Of the entry and of the value. Longer names are hard to use, and the server refuses very long ones.
+const MAX_PART: usize = 60;
+
+/// "Büro-NAS 2" becomes "BURO_NAS_2". Empty when nothing of it can be in the name of an environment variable.
+fn to_variable(text: &str) -> String {
+    let category = CodePointMapData::<GeneralCategory>::new();
+    let decomposed = DecomposingNormalizerBorrowed::new_nfkd().normalize(text);
+    let is_mark = |c: char| {
+        matches!(
+            category.get(c),
+            GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark
+        )
+    };
+    let mut name = String::new();
+    for c in decomposed.chars().filter(|c| !is_mark(*c)).flat_map(char::to_uppercase) {
+        if c.is_ascii_uppercase() || c.is_ascii_digit() {
+            name.push(c);
+        } else if !name.ends_with('_') {
+            name.push('_');
+        }
+        // One more, for the `_` at the start which goes away
+        if name.len() > MAX_PART {
+            break;
+        }
+    }
+    name.truncate(MAX_PART);
+    let name = name.strip_prefix('_').unwrap_or(&name);
+    name.strip_suffix('_').unwrap_or(name).to_owned()
+}
+
+/// Changes a name which `vwsm run` would refuse.
+fn allowed(name: &str) -> String {
+    let refused = DENIED.contains(&name) || DENIED_PREFIXES.iter().any(|prefix| name.starts_with(prefix));
+    let mut name = if refused {
+        format!("MY_{name}")
+    } else {
+        name.to_owned()
+    };
+    if name.ends_with(DENIED_SUFFIX) {
+        name.push_str("_VALUE");
+    }
+    name
+}
+
+/// A name for a value of a vault entry, which programs can use for an environment variable. The web vault suggests the
+/// same ones, see its `suggested-names.ts`. It isn't one of the `used` ones, and is added to them.
+pub fn suggest(entry: &str, value: &str, used: &mut HashSet<String>) -> String {
+    let parts = [to_variable(entry), to_variable(value)];
+    let mut base = parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("_");
+    if base.is_empty() {
+        base = "SECRET".to_owned();
+    }
+    if base.starts_with(|c: char| c.is_ascii_digit()) {
+        base.insert(0, '_');
+    }
+    let mut name = allowed(&base);
+    // With a number at the end it can be a refused one again, like `GEM_2`
+    let mut count = 1;
+    while used.contains(&name) {
+        count += 1;
+        name = allowed(&format!("{base}_{count}"));
+    }
+    used.insert(name.clone());
+    name
+}
+
 /// The secrets for `vwsm run`: the ones with these names, or all of them for `None`.
 ///
 /// A secret which can't be decrypted never stands in the way of a name that was found, or everybody with write access
@@ -178,6 +245,54 @@ mod tests {
              \u{e0100}\u{34f}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{3164}\u{ffa0}\u{fff9}\u{1d173}\u{e0000}";
         assert_eq!(printable(&format!("a{invisible}b")), "ab");
         assert_eq!(printable("Zugang für Übung ✓ 日本 ❤\u{fe0f} e\u{301}"), "Zugang für Übung ✓ 日本 ❤ e\u{301}");
+    }
+
+    /// The names for these values of one entry, like `suggestNames` of the web vault.
+    fn suggested(entry: &str, values: &[&str]) -> Vec<String> {
+        let mut used = HashSet::new();
+        values.iter().map(|value| suggest(entry, value, &mut used)).collect()
+    }
+
+    /// The cases of `suggested-names.spec.ts` of the web vault.
+    #[test]
+    fn suggested_names_are_those_of_the_web_vault() {
+        let joined = suggested("Shop database", &["username", "password", "API token"]);
+        assert_eq!(joined, ["SHOP_DATABASE_USERNAME", "SHOP_DATABASE_PASSWORD", "SHOP_DATABASE_API_TOKEN"]);
+        let long = format!("{} {}", "a".repeat(59), "b".repeat(1000));
+        let shortened = format!("{}_PASSWORD", "A".repeat(59));
+        for (entry, value, name) in [
+            ("  Fritz!Box (Büro) ", "password", "FRITZ_BOX_BURO_PASSWORD"),
+            ("Straße", "password", "STRASSE_PASSWORD"),
+            ("3D printer", "password", "_3D_PRINTER_PASSWORD"),
+            ("密码", "password", "PASSWORD"),
+            ("", "password", "PASSWORD"),
+            ("Git", "password", "MY_GIT_PASSWORD"),
+            ("ssh nas", "password", "MY_SSH_NAS_PASSWORD"),
+            ("Python", "password", "MY_PYTHON_PASSWORD"),
+            ("GitLab", "password", "GITLAB_PASSWORD"),
+            ("NAS", "private_key", "NAS_PRIVATE_KEY"),
+            ("SSH", "private_key", "MY_SSH_PRIVATE_KEY"),
+            ("Node", "options", "MY_NODE_OPTIONS"),
+            ("", "Path", "MY_PATH"),
+            ("npm config", "token", "MY_NPM_CONFIG_TOKEN"),
+            ("NAS", "proxy", "NAS_PROXY_VALUE"),
+            ("ssh", "proxy", "MY_SSH_PROXY_VALUE"),
+            (&long, "password", &shortened),
+        ] {
+            assert_eq!(suggested(entry, &[value]), [name], "{entry:?} {value:?}");
+            check_variable_name(name).unwrap();
+        }
+        assert_eq!(suggested("密码", &["gem", "Gem"]), ["GEM", "MY_GEM_2"]);
+        let twice = suggested("NAS", &["password", "Password", "pass-word"]);
+        assert_eq!(twice, ["NAS_PASSWORD", "NAS_PASSWORD_2", "NAS_PASS_WORD"]);
+        assert_eq!(suggested("密码", &["密码", ""]), ["SECRET", "SECRET_2"]);
+    }
+
+    #[test]
+    fn a_name_which_is_taken_gets_a_number() {
+        let mut used = HashSet::from(["NAS_PASSWORD".to_owned(), "NAS_PASSWORD_2".to_owned()]);
+        assert_eq!(suggest("NAS", "password", &mut used), "NAS_PASSWORD_3");
+        assert_eq!(suggest("NAS", "password", &mut used), "NAS_PASSWORD_4");
     }
 
     fn list(names: &[&str], unreadable: &[&str]) -> SecretList {

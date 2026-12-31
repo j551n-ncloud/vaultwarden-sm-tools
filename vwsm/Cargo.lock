@@ -3144,6 +3144,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "hmac",
+ "icu_normalizer",
  "icu_properties",
  "libc",
  "rpassword",

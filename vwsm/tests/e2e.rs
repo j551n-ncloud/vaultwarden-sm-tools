@@ -1607,6 +1607,146 @@ fn certificates_which_run_out_are_listed() {
     assert_eq!(expiring("0"), changed_line);
 }
 
+#[test]
+#[ignore = "needs a server"]
+fn a_collection_becomes_connected_secrets() {
+    let (email, admin) = sign_up("wendy");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let (_, token) = machine(&admin, org, &infra, false);
+    let date = (Utc::now() + TimeDelta::days(100)).to_rfc3339_opts(SecondsFormat::Secs, true);
+    let certificate = certificate(&date);
+
+    // Everything goes into the only collection of a new organization
+    let (key, wrapped) = new_entry_key(org, true);
+    let login = Entry::add(&admin, org, key, wrapped, |entry| {
+        let mut body = entry.login("the user", "the notes", &[]);
+        body["name"] = entry.seal("Shop database").into();
+        body
+    });
+    let (key, wrapped) = new_entry_key(org, false);
+    let ssh = Entry::add(&admin, org, key, wrapped, |entry| entry.ssh_key("the\nprivate key\n"));
+    let (key, wrapped) = new_entry_key(org, true);
+    let note_body = |entry: &Entry, more: &[(&str, &str)]| {
+        let mut body = entry.login("", "", &[]);
+        body["type"] = 2.into();
+        body["login"] = Value::Null;
+        body["secureNote"] = json!({ "type": 0 });
+        body["name"] = entry.seal("Server note\x1b\r\n").into();
+        let field = |kind: u8, name: &str, value: &str| json!({ "type": kind, "name": entry.seal(name), "value": entry.seal(value) });
+        let mut fields = vec![
+            field(1, "API token", &certificate),
+            // As old entries have it
+            json!({ "Type": "0", "Name": entry.seal("url"), "Value": entry.seal("the url") }),
+            field(2, "checkbox", "true"),
+            field(0, "twice", "one"),
+            field(1, "twice", "two"),
+        ];
+        fields.extend(more.iter().map(|(name, value)| field(0, name, value)));
+        body["fields"] = fields.into();
+        body
+    };
+    let note = Entry::add(&admin, org, key, wrapped, |entry| note_body(entry, &[]));
+    let trashed = Entry::create(&admin, org, "in the trash", false);
+    admin.client.put(&format!("/api/ciphers/{}/delete", trashed.id), &json!({})).unwrap();
+
+    let collections = format!("/api/organizations/{}/collections", org.id);
+    let body = json!({ "name": encrypt("other", &org.key).unwrap(), "users": [], "groups": [] });
+    let other = admin.client.post(&collections, &body).unwrap();
+    let body = json!({ "cipher": trashed.body("elsewhere"), "collectionIds": [other["id"]] });
+    admin.client.post("/api/ciphers/create", &body).unwrap();
+    // Its name is taken, and it isn't connected
+    create_secret(&admin.client, org, Some(&infra), "SERVER_NOTE_URL", "typed").unwrap();
+
+    let connect = |more: &[&str]| {
+        let args = [&["connect-collection", org.id.as_str(), "Default", "infra"], more].concat();
+        vwsm_admin(&email, &args)
+    };
+    let secrets = || list_secrets(&admin.client, org, None).unwrap().secrets;
+
+    let plan = "create     SERVER_NOTE_API_TOKEN  from Server note, custom field API token\n\
+         create     SERVER_NOTE_URL_2  from Server note, custom field url\n\
+         leave out  Server note, custom field twice: the name of the custom field is not unique\n\
+         leave out  Server note, custom field twice: the name of the custom field is not unique\n\
+         create     SHOP_DATABASE_PASSWORD  from Shop database, password\n\
+         create     MY_SSH_PRIVATE_KEY  from ssh, private key\n";
+    assert_eq!(stdout(&connect(&["--dry-run"])), format!("{plan}Secrets to create: 4. Values left out: 2.\n"));
+    // Also without a question, it only shows them
+    assert_eq!(stdout(&connect(&["--dry-run", "--yes"])), stdout(&connect(&["--dry-run"])));
+    let unasked = connect(&[]);
+    let error = String::from_utf8(unasked.stderr).unwrap();
+    assert_eq!(
+        (unasked.status.success(), error.as_str()),
+        (false, "Error: Nothing was created: without a terminal, use --yes\n")
+    );
+    assert_eq!(secrets().len(), 1);
+
+    assert_eq!(stdout(&connect(&["--yes"])), format!("{plan}Secrets created: 4. Values left out: 2.\n"));
+    let machine = MachineSession::login(&server(), &token).unwrap();
+    let listed = secrets();
+    assert_eq!(listed.len(), 5);
+    for (name, value, entry, field, custom) in [
+        ("SERVER_NOTE_API_TOKEN", certificate.as_str(), &note, "custom", Some("API token")),
+        ("SERVER_NOTE_URL_2", "the url", &note, "custom", Some("url")),
+        ("SHOP_DATABASE_PASSWORD", "password", &login, "password", None),
+        ("MY_SSH_PRIVATE_KEY", "the\nprivate key\n", &ssh, "privateKey", None),
+    ] {
+        let secret = listed.iter().find(|secret| secret.name == name).expect(name);
+        assert_eq!(secret.project.as_deref(), Some(infra.as_str()));
+        let path = format!("/api/secrets/{}", secret.id);
+        let link = &admin.client.get(&path).unwrap()["link"];
+        assert_eq!(
+            (&link["cipherId"], &link["field"], &link["state"]),
+            (&json!(entry.id), &json!(field), &json!("synced"))
+        );
+        let field_name = link["fieldName"].as_str().map(|name| decrypt(name, &org.key).unwrap());
+        assert_eq!(field_name.as_deref(), custom, "{name}");
+        assert_eq!(machine.client.get(&path).unwrap()["connected"], true);
+        let read = printed(&token, &["secret", "get", &secret.id], "");
+        assert_eq!(read, (format!("{value}\n"), String::new()), "{name}");
+    }
+    let expiring = stdout(&vwsm(&token, &["secret", "list", "--expiring", "3650"], ""));
+    assert!(expiring.ends_with(&format!("  {date}  SERVER_NOTE_API_TOKEN\n")), "{expiring}");
+
+    // Only what is new, also by id
+    let again = stdout(&connect(&["--yes"]));
+    assert!(again.ends_with("Secrets created: 0. Values left out: 6.\n"), "{again}");
+    assert_eq!(again.matches(": already connected\n").count(), 4, "{again}");
+    let default = admin.client.get(&collections).unwrap()["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|collection| collection["id"] != other["id"])
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let args = ["connect-collection", &org.id, &default, &infra, "--values", "username", "--yes"];
+    assert_eq!(
+        stdout(&vwsm_admin(&email, &args)),
+        "create     SHOP_DATABASE_USERNAME  from Shop database, username\nSecrets created: 1. Values left out: 0.\n"
+    );
+    assert_eq!(secrets().len(), 6);
+
+    // A name which the server finds too long: the others are still created
+    note.save(&note_body(&note, &[(&"n".repeat(900), "refused value"), ("zone", "the zone")]));
+    let output = connect(&["--yes"]);
+    assert!(!output.status.success());
+    let printed_out = String::from_utf8(output.stdout).unwrap();
+    assert!(printed_out.ends_with("Secrets created: 1. Values left out: 6.\n"), "{printed_out}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.starts_with("Error: SERVER_NOTE_NNN") && error.contains(": 400 "), "{error}");
+    assert!(error.ends_with("Error: Secrets not created: 1\n"), "{error}");
+    assert!(!error.contains("refused value") && !printed_out.contains("the zone"), "{error}");
+    assert_eq!(secrets().len(), 7);
+
+    for (collection, project) in [("default", "infra"), ("Default", "missing")] {
+        let output = vwsm_admin(&email, &["connect-collection", &org.id, collection, project, "--yes"]);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert!(String::from_utf8(output.stderr).unwrap().starts_with("Error: There is no "));
+    }
+}
+
 /// Not a real certificate: only the parts around its `notAfter`, which is all that vwsm reads.
 fn certificate(not_after: &str) -> String {
     let der = |tag: u8, content: &[u8]| [&[tag, u8::try_from(content.len()).unwrap()], content].concat();

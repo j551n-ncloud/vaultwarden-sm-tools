@@ -195,7 +195,7 @@ A value that was written without a date gets one when you write it again.
 ## Connected secrets
 
 A connected secret and its vault entry stay in sync.
-An Owner or Admin connects them in the web vault.
+An Owner or Admin connects them in the web vault, or with [`vwsm`](#connect-a-whole-collection).
 The vault entry is in the organization of the secret, or in the personal vault of an Owner or Admin.
 A connection to a personal entry only counts while that person is an Owner or Admin.
 A secret can be connected to one of these values of a vault entry:
@@ -203,6 +203,61 @@ A secret can be connected to one of these values of a vault entry:
 - the password, the username or the notes
 - a custom field
 - the private key of an SSH key entry
+
+### Connect a whole collection
+
+`vwsm admin connect-collection` creates one connected secret for each value of the vault entries in one collection.
+You must be an Owner or Admin of the organization. The project must exist.
+
+1. Set your email address: `export VWSM_EMAIL=you@example.com`.
+2. Show what the command would create: `vwsm admin connect-collection <org> <collection> <project> --dry-run`.
+3. Read the list. It shows names of entries, fields and secrets. It never shows a value.
+
+WARNING: The machine accounts of the project can read all the new secrets.
+Make sure that each entry of the collection is for these machines.
+
+4. Run `vwsm admin connect-collection <org> <collection> <project>`.
+5. Type `yes`.
+
+For `<org>`, use the ID. For `<collection>` and `<project>`, use the ID or the exact name.
+Add `--yes` to skip the question. You need it if there is no terminal.
+
+Use `--values` to select the values. Separate them with commas. The default is `password,private-key,custom`.
+
+| Value | Vault entries that have it |
+|---|---|
+| `password` | Logins |
+| `username` | Logins |
+| `notes` | All entries |
+| `private-key` | SSH key entries |
+| `custom` | All entries, each text field and hidden field |
+
+The command uses only entries of the organization that are in the collection.
+It does not list entries in the trash.
+It leaves out a value in these cases, and it shows the reason:
+
+| Condition |
+|---|
+| The value is empty. |
+| The value is longer than 26,191 bytes. |
+| A custom field has no name, or its name is not unique in the entry. |
+| The value already has a connected secret in the organization. |
+| You may not see the passwords of the entry. |
+| The tool cannot decrypt the entry or the value. |
+
+You can run the command again. It creates only the secrets for new values.
+A secret in the trash does not count as connected. The command creates a new secret for its value.
+Restore the secret first if you want to keep it.
+
+The name of a secret is the name of the entry and of the value, for example `SHOP_DATABASE_PASSWORD`.
+The web vault suggests the same names.
+A name that `vwsm run` refuses gets a change, for example `MY_SSH_PRIVATE_KEY`.
+A name that is already in use gets a number at the end.
+
+If the server refuses a secret, the command still creates the others.
+It shows each refused secret and then fails.
+
+A new value of a custom field reaches the machine only after an Owner or Admin opened the web vault.
 
 ### Read a connected secret
 

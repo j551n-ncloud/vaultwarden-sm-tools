@@ -17,7 +17,8 @@ bitwarden-encoding = { git = "https://github.com/bitwarden/sdk-internal.git", re
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 data-encoding = "2"
-# For the categories of characters, `url` already needs it
+# For the categories of characters and the parts of letters like `ü`, `url` already needs both
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 icu_properties = "2"
 clap = { version = "4", features = ["derive", "env"] }
 rpassword = "7"

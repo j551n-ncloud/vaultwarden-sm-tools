@@ -32,6 +32,9 @@ const CLIENT_VERSION: &str = "2026.10.0";
 
 const LOGIN: &str = "/identity/connect/token";
 
+/// In bytes.
+const MAX_ANSWER: u64 = 100 * 1024 * 1024;
+
 pub struct Client {
     agent: ureq::Agent,
     server: String,
@@ -280,7 +283,8 @@ fn choose_provider(providers: &[Value]) -> Result<&'static str> {
 
 fn parse(path: &str, mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     let status = response.status();
-    let body = response.body_mut().read_to_string()?;
+    // All entries of a large vault are more than the 10 MB of `read_to_string`
+    let body = response.body_mut().with_config().limit(MAX_ANSWER).lossy_utf8(true).read_to_string()?;
     let json = serde_json::from_str(&body);
     if status.is_success() {
         // Some endpoints answer nothing
@@ -369,8 +373,8 @@ pub fn encrypt(value: &str, key: &SymmetricCryptoKey) -> Result<String> {
     Ok(value.encrypt_with_key(key)?.to_string())
 }
 
-/// The key the values of a connected vault entry are encrypted with: its own one, or else the organization key.
-fn entry_key(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<SymmetricCryptoKey> {
+/// The key the values of a vault entry are encrypted with: its own one, or else the organization key.
+pub(crate) fn entry_key(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<SymmetricCryptoKey> {
     let wrapped = match &entry["key"] {
         Value::Null => return Some(org_key.clone()),
         wrapped => wrapped.as_str()?.parse::<EncString>().ok()?,
@@ -618,6 +622,30 @@ impl UserSession {
         let query = [("start", &*format_date(start)), ("end", &*format_date(end))];
         let list = self.client.get_with(&format!("/api/organizations/{}/sm-events", org.id), &query)?;
         Ok(data(&list)?.iter().map(Event::from_json).collect())
+    }
+
+    /// Id and name of the collections of the organization which the user can see. No name if it can't be decrypted.
+    pub fn list_collections(&self, org: &Org) -> Result<Vec<(String, Option<String>)>> {
+        let list = self.client.get("/api/collections")?;
+        data(&list)?
+            .iter()
+            .filter(|collection| collection["organizationId"] == org.id.as_str())
+            .map(|collection| {
+                let name = collection["name"].as_str().and_then(|name| decrypt(name, &org.key).ok());
+                Ok((text(collection, "id")?.to_owned(), name))
+            })
+            .collect()
+    }
+
+    /// The vault entries the user can see, as the server sends them.
+    pub fn ciphers(&self) -> Result<Vec<Value>> {
+        Ok(data(&self.client.get("/api/ciphers")?)?.clone())
+    }
+
+    /// The secrets of the organization as the server sends them, with their connections.
+    pub fn secrets(&self, org: &Org) -> Result<Vec<Value>> {
+        let list = self.client.get(&format!("/api/organizations/{}/secrets", org.id))?;
+        list["secrets"].as_array().cloned().ok_or_else(|| anyhow!("The answer has no secrets"))
     }
 
     pub fn trash(&self, org: &Org) -> Result<SecretList> {
@@ -949,6 +977,24 @@ pub fn list_projects(client: &Client, org: &Org) -> Result<Vec<(String, String, 
 }
 
 pub fn create_secret(client: &Client, org: &Org, project: Option<&str>, name: &str, value: &str) -> Result<String> {
+    post_secret(client, org, secret_body(org, project, name, value)?)
+}
+
+/// With the connection to a vault entry, which only a person can make.
+pub fn create_connected_secret(
+    client: &Client,
+    org: &Org,
+    project: &str,
+    name: &str,
+    value: &str,
+    link: &Value,
+) -> Result<String> {
+    let mut body = secret_body(org, Some(project), name, value)?;
+    body["link"] = link.clone();
+    post_secret(client, org, body)
+}
+
+fn secret_body(org: &Org, project: Option<&str>, name: &str, value: &str) -> Result<Value> {
     let mut body = json!({
         "key": encrypt(name, &org.key)?,
         "value": encrypt(value, &org.key)?,
@@ -956,6 +1002,10 @@ pub fn create_secret(client: &Client, org: &Org, project: Option<&str>, name: &s
         "projectIds": project.into_iter().collect::<Vec<_>>(),
     });
     add_expiry_date(&mut body, value, &org.key)?;
+    Ok(body)
+}
+
+fn post_secret(client: &Client, org: &Org, body: Value) -> Result<String> {
     let secret = client.post(&format!("/api/organizations/{}/secrets", org.id), &body)?;
     Ok(text(&secret, "id")?.to_owned())
 }

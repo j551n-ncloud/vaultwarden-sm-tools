@@ -13,9 +13,11 @@ use serde_json::Value;
 use uuid::Uuid;
 use vwsm::{
     api::{
-        MAX_EVENTS, MachineSession, SecretList, UserSession, Vault, create_secret, delete_secret, edit_secret,
-        format_expiry, get_value, list_projects, list_secrets, list_versions, restore_version,
+        MAX_EVENTS, MachineSession, SecretList, UserSession, Vault, create_connected_secret, create_secret,
+        delete_secret, edit_secret, format_expiry, get_value, list_projects, list_secrets, list_versions,
+        restore_version,
     },
+    collection::{self, Field},
     names::{printable, select},
     state,
     token::AccessToken,
@@ -165,6 +167,23 @@ enum AdminCommand {
         /// Keep a line break at the end of the value from stdin
         #[arg(long)]
         exact: bool,
+    },
+    /// Create a connected secret for each value of the vault entries in a collection, after showing them and asking
+    ConnectCollection {
+        org: Uuid,
+        /// Id or exact name
+        collection: String,
+        /// Id or exact name
+        project: String,
+        /// Which values of the entries
+        #[arg(long, value_enum, value_delimiter = ',', default_value = "password,private-key,custom")]
+        values: Vec<Field>,
+        /// Only show what would be created
+        #[arg(long)]
+        dry_run: bool,
+        /// Don't ask. Needed without a terminal
+        #[arg(long)]
+        yes: bool,
     },
     /// Create a machine account with access to a project and print its id
     CreateMachine {
@@ -494,6 +513,17 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             let value = read_value(*exact)?;
             out(&create_secret(&session.client, org, Some(&project.to_string()), name, &value)?);
         }
+        AdminCommand::ConnectCollection {
+            org,
+            collection,
+            project,
+            values,
+            dry_run,
+            yes,
+        } => {
+            let source = (collection.as_str(), project.as_str());
+            connect_collection(&session, &org.to_string(), source, values, *dry_run, *yes)?;
+        }
         AdminCommand::CreateMachine {
             org,
             project,
@@ -597,18 +627,78 @@ fn empty_trash(session: &UserSession, org: &str, yes: bool) -> Result<()> {
         warn(&format!("{}  (can't be decrypted)", secret.id));
     }
     if !yes {
-        if !std::io::stdin().is_terminal() {
-            bail!("Nothing was deleted: without a terminal, use --yes")
-        }
-        std::io::stderr().write_all(b"Type \"yes\" to delete them: ")?;
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if answer.trim() != "yes" {
-            bail!("Nothing was deleted")
-        }
+        confirm("delete", "Nothing was deleted")?;
     }
     // Exactly what was shown, not what got into the trash since then
     session.empty_trash(org, &trash)
+}
+
+fn confirm(action: &str, otherwise: &str) -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!("{otherwise}: without a terminal, use --yes")
+    }
+    write!(std::io::stderr(), "Type \"yes\" to {action} them: ")?;
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if answer.trim() != "yes" {
+        bail!("{otherwise}")
+    }
+    Ok(())
+}
+
+/// `source` is the collection and the project, as they were typed.
+fn connect_collection(
+    session: &UserSession,
+    org: &str,
+    source: (&str, &str),
+    values: &[Field],
+    dry_run: bool,
+    yes: bool,
+) -> Result<()> {
+    let org = session.org(org)?;
+    let client = &session.client;
+    let collection = collection::find("collection", source.0, &session.list_collections(org)?)?;
+    let projects: Vec<_> = list_projects(client, org)?.into_iter().map(|(id, name, _)| (id, Some(name))).collect();
+    let project = collection::find("project", source.1, &projects)?;
+    let plan = collection::plan(&session.ciphers()?, &session.secrets(org)?, org, &collection, values);
+
+    let mut new = Vec::new();
+    let mut left_out = 0;
+    for item in &plan {
+        match &item.outcome {
+            Ok(secret) => {
+                // The name of the secret first: whoever names an entry can't fake that part of the line
+                out(&format!("create     {}  from {}", secret.name, item.source));
+                new.push((secret, &item.source));
+            }
+            Err(reason) => {
+                out(&format!("leave out  {}: {reason}", item.source));
+                left_out += 1;
+            }
+        }
+    }
+    if dry_run {
+        out(&format!("Secrets to create: {}. Values left out: {left_out}.", new.len()));
+        return Ok(());
+    }
+    // No question about nothing
+    if !yes && !new.is_empty() {
+        confirm("create", "Nothing was created")?;
+    }
+
+    let mut refused = 0;
+    for (secret, source) in &new {
+        // The others are still tried
+        if let Err(error) = create_connected_secret(client, org, &project, &secret.name, &secret.value, &secret.link) {
+            warn(&format!("Error: {} from {source} was not created: {error:#}", secret.name));
+            refused += 1;
+        }
+    }
+    out(&format!("Secrets created: {}. Values left out: {left_out}.", new.len() - refused));
+    if refused > 0 {
+        bail!("Secrets not created: {refused}")
+    }
+    Ok(())
 }
 
 fn read_value(exact: bool) -> Result<String> {
