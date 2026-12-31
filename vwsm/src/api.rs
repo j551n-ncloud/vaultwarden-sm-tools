@@ -317,13 +317,6 @@ fn entry_key(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<SymmetricCry
 /// What the connected vault entry has now, if the server sent it and it can be used.
 fn entry_value(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<String> {
     let key = entry_key(entry, org_key)?;
-    // The server can't read the names of custom fields, so it may have sent another field than the connected one
-    if !entry["name"].is_null() || !entry["knownName"].is_null() {
-        let name = decrypt(entry["name"].as_str()?, &key).ok()?;
-        if name != decrypt(entry["knownName"].as_str()?, org_key).ok()? {
-            return None;
-        }
-    }
     decrypt(entry["value"].as_str()?, &key).ok().filter(|value| !value.is_empty())
 }
 
@@ -1009,7 +1002,7 @@ mod tests {
         });
         let value = value.map(|value| encrypt(value, own.unwrap_or(&org.key)).unwrap());
         json!({
-            "value": value, "name": null, "knownName": null, "key": wrapped, "mayChange": may_change,
+            "value": value, "key": wrapped, "mayChange": may_change,
             "revisionDate": "2026-12-31T01:02:03.000004Z",
         })
     }
@@ -1054,37 +1047,6 @@ mod tests {
         let mut not_a_string = entry(&org, None, Some("new"), false);
         not_a_string["key"] = 1.into();
         assert_eq!(read(secret(&org, "old", true, not_a_string)), old(true));
-    }
-
-    #[test]
-    fn a_custom_field_is_only_used_with_the_connected_name() {
-        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
-        for key in [Some(&own), None] {
-            let entry_key = key.unwrap_or(&org.key);
-            let read = |name: Value, known_name: Value| {
-                let mut entry = entry(&org, key, Some("new"), false);
-                entry["name"] = name;
-                entry["knownName"] = known_name;
-                let (client, server) = ok(&[secret(&org, "old", true, entry)]);
-                let value = get_value(&client, &org, &id).unwrap();
-                server.join().unwrap();
-                value
-            };
-            let name = |name: &str| json!(encrypt(name, entry_key).unwrap());
-            let known = |name: &str| json!(encrypt(name, &org.key).unwrap());
-            assert_eq!(read(name("token"), known("token")), ("new".to_owned(), false));
-            for (name, known_name) in [
-                (name("other"), known("token")),
-                (name("Token"), known("token")),
-                (name("token"), Value::Null),
-                (Value::Null, known("token")),
-                (json!("2.x"), known("token")),
-                (name("token"), json!("2.x")),
-                (json!(1), json!(1)),
-            ] {
-                assert_eq!(read(name, known_name), ("old".to_owned(), true));
-            }
-        }
     }
 
     #[test]

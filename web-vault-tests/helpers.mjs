@@ -251,11 +251,9 @@ class Org {
     const custom = !["password", "username", "notes", "privateKey"].includes(field);
     const content = await entry.read();
     const { revisionDate } = await this.owner.get(`api/ciphers/${entry.id}`);
-    // Without its position, the server takes a custom field for gone
-    const fieldPosition = custom ? Object.keys(content.fields).indexOf(field) : null;
     await this.owner.put(`api/secrets/${secretId}`, {
       value: this.seal(custom ? content.fields[field] : content[field]),
-      link: { cipherId: entry.id, field: custom ? "custom" : field, fieldName: custom ? this.seal(field) : null, fieldPosition, cipherRevisionDate: revisionDate },
+      link: { cipherId: entry.id, field: custom ? "custom" : field, fieldName: custom ? this.seal(field) : null, cipherRevisionDate: revisionDate },
     });
   }
 

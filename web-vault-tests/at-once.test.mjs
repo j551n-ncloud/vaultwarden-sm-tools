@@ -6,7 +6,9 @@ import { vwsmResult } from "./helpers.mjs";
 import { button, choose, dialog, eventually, field, main, save, tick } from "./page.mjs";
 
 const PICKER = "Choose from vault";
-const AT_ONCE = "Everybody who can edit this entry can also change this secret. Machines get a new value at once.";
+const SHARED =
+  "Everybody who can edit this entry can also change this secret. Machines get a new value at once. " +
+  "For a custom field they get it only after the web vault was opened the next time.";
 const LATER = "Machines get a new value after the web vault was opened the next time.";
 
 /** A new secret with one value of an entry, connected like a user does it. */
@@ -35,7 +37,7 @@ async function get(token, id) {
 
 const FIELDS = { host: "pi", port: "80", user: "admin", "the address of the API": "https://pi", "API token": "token 1" };
 
-worldTest("a custom field connected in the browser reaches machines at once", async ({ page, openVault, closeVault, nora, org, token }) => {
+worldTest("a custom field connected in the browser reaches machines after the web vault was opened", async ({ page, openVault, closeVault, nora, org, token }) => {
   const entry = await nora.createEntry("Pi-hole", { org, password: "p", fields: FIELDS });
   await openVault();
   await connectInBrowser(page, "API_TOKEN", "Pi-hole", "API token");
@@ -44,57 +46,47 @@ worldTest("a custom field connected in the browser reaches machines at once", as
   await closeVault();
 
   await entry.edit({ fields: { ...FIELDS, "API token": "token 2" } });
+  assert.deepEqual(await get(token, id), ["token 1", "outdated"]);
+  await openVault();
+  await eventually(value, "token 2");
+  await eventually(() => org.linkState(id), "synced");
   assert.deepEqual(await get(token, id), ["token 2", ""]);
-  assert.equal(await value(), "token 1", "It came from the entry, not from the secret");
-  await openVault();
-  await eventually(value, "token 2");
   await nothingAsked(page);
 });
 
-worldTest("after the fields of an entry were moved a machine gets no other field", async ({ page, openVault, closeVault, nora, org, token }) => {
-  const entry = await nora.createEntry("Pi-hole", { org, password: "p", fields: FIELDS });
-  await openVault();
-  await connectInBrowser(page, "API_TOKEN", "Pi-hole", "API token");
-  const id = await org.secretId("API_TOKEN");
-  const value = async () => (await org.secret(id)).value;
-  await closeVault();
-
-  // With a name of a similar length, so that the server can't see the swap, and with a much longer one
+worldTest("a custom field is found by its name after the fields of the entry were moved", async ({ page, openVault, closeVault, org, token, connected }) => {
+  const { entry, id, value } = await connected("API_TOKEN", { fields: FIELDS }, "API token");
   const { host, port, user, "the address of the API": address } = FIELDS;
-  for (const fields of [
-    { host, port, "API token": "token 2", "the address of the API": address, user },
-    { host, port, user, "API token": "token 2", "the address of the API": address },
-  ]) {
-    await entry.edit({ fields });
-    assert.deepEqual(await get(token, id), ["token 1", "outdated"]);
-  }
+  await entry.edit({ fields: { "API token": "token 2", host, port, "the address of the API": address, user } });
+  assert.deepEqual(await get(token, id), ["token 1", "outdated"]);
   await openVault();
   await eventually(value, "token 2");
+  await eventually(() => org.linkState(id), "synced");
   await nothingAsked(page);
   await closeVault();
-
-  // The new place is known now
-  await entry.edit({ fields: { host, port, user, "API token": "token 3", "the address of the API": address } });
-  assert.deepEqual(await get(token, id), ["token 3", ""]);
-  assert.equal(await value(), "token 2");
+  assert.deepEqual(await get(token, id), ["token 2", ""]);
 });
 
-worldTest("a custom field which is gone leaves machines the value of the secret", async ({ page, openVault, closeVault, org, token, connected }) => {
-  // Of the same type and with names of a similar length, so that the server can't tell them apart
+worldTest("a custom field which is gone leaves the secret its value", async ({ page, openVault, closeVault, org, token, connected }) => {
   const fields = { "API token": "token 1", "API other": "other" };
   const { entry, id, value } = await connected("API_TOKEN", { fields }, "API token");
   await entry.edit({ fields: { "API other": "other" } });
-  const told = page.waitForResponse((response) => response.request().method() === "PUT" && response.url().endsWith(`/api/secrets/${id}`));
+  // The sync reads the secret, and then has nothing to do
+  const looked = page.waitForResponse((response) => response.request().method() === "GET" && response.url().endsWith(`/api/secrets/${id}`));
   await openVault();
-  await told;
+  await looked;
   await eventually(() => badge(page, "API_TOKEN"), "Outdated");
+  await nothingAsked(page);
   await closeVault();
   assert.deepEqual(await get(token, id), ["token 1", "outdated"]);
   assert.deepEqual([await value(), await org.linkState(id)], ["token 1", "vaultChanged"]);
 
-  // The entry looks like before again, but the server has forgotten where the field was
+  // A field with this name is the connected one again
   await entry.edit({ fields: { ...fields, "API token": "token 3" } });
-  assert.deepEqual(await get(token, id), ["token 1", "outdated"]);
+  await openVault();
+  await eventually(value, "token 3");
+  await eventually(() => org.linkState(id), "synced");
+  assert.deepEqual(await get(token, id), ["token 3", ""]);
 });
 
 worldTest("username and notes reach machines at once, those of the personal vault don't", async ({ page, openVault, closeVault, nora, org, token }) => {
@@ -102,7 +94,7 @@ worldTest("username and notes reach machines at once, those of the personal vaul
   const shared = await nora.createEntry("Pi-hole", { org, ...content });
   const own = await nora.createEntry("My router", content);
   await openVault();
-  for (const [entry, hint] of [["Pi-hole", AT_ONCE], ["My router", LATER]]) {
+  for (const [entry, hint] of [["Pi-hole", SHARED], ["My router", LATER]]) {
     await button(main(page), "New secret").first().click();
     const opened = dialog(page, "New secret");
     await button(opened, PICKER).click();

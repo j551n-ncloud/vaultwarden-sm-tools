@@ -1065,26 +1065,18 @@ impl<'a> Entry<'a> {
         self.admin.client.put(&format!("/api/ciphers/{}", self.id), body).unwrap();
     }
 
-    /// The link as the web vault sends it. A custom field has a name and a position.
-    fn link(&self, field: &str, custom: Option<(&str, usize)>) -> Value {
+    /// The link as the web vault sends it. A custom field has a name.
+    fn link(&self, field: &str, custom: Option<&str>) -> Value {
         json!({
             "cipherId": self.id,
             "field": field,
-            "fieldName": custom.map(|(name, _)| encrypt(name, &self.org.key).unwrap()),
-            "fieldPosition": custom.map(|(_, position)| position),
+            "fieldName": custom.map(|name| encrypt(name, &self.org.key).unwrap()),
             "cipherRevisionDate": self.get()["revisionDate"],
         })
     }
 
     /// A new secret with this value, connected to that field.
-    fn connect_field(
-        &self,
-        project: &str,
-        name: &str,
-        value: &str,
-        field: &str,
-        custom: Option<(&str, usize)>,
-    ) -> Uuid {
+    fn connect_field(&self, project: &str, name: &str, value: &str, field: &str, custom: Option<&str>) -> Uuid {
         let secret = id(&create_secret(&self.admin.client, self.org, Some(project), name, value).unwrap());
         let body = json!({ "link": self.link(field, custom) });
         self.admin.client.put(&format!("/api/secrets/{secret}"), &body).unwrap();
@@ -1310,7 +1302,7 @@ fn a_newer_vault_entry_is_not_overwritten() {
 
 #[test]
 #[ignore = "needs a server"]
-fn every_connected_value_reaches_the_machine() {
+fn every_value_but_a_custom_field_reaches_the_machine() {
     let (_, admin) = sign_up("mia");
     let org = &admin.orgs[0];
     let infra = admin.create_project(org, "infra").unwrap();
@@ -1326,19 +1318,18 @@ fn every_connected_value_reaches_the_machine() {
         let entry = Entry::add(&admin, org, key, wrapped, |entry| entry.login("old user", "old notes", &old));
         let username = entry.connect_field(&infra, "USERNAME", "old user", "username", None);
         let notes = entry.connect_field(&infra, "NOTES", "old notes", "notes", None);
-        let custom = entry.connect_field(&infra, "CUSTOM", "old token", "custom", Some(("token", 1)));
         assert_eq!(get(&username), new("old user"));
         // Even with the switch, a machine only ever changes a password
         let cipher = entry.get();
-        for (name, value, field, position) in
-            [("EDITED_USERNAME", "old user", "username", None), ("EDITED_CUSTOM", "old token", "custom", Some(1))]
+        for (name, value, field, custom) in
+            [("EDITED_USERNAME", "old user", "username", None), ("EDITED_CUSTOM", "old token", "custom", Some("token"))]
         {
-            let secret = entry.connect_field(&infra, name, value, field, position.map(|position| ("token", position)));
+            let secret = entry.connect_field(&infra, name, value, field, custom);
             assert_eq!(edit(&secret), (String::new(), NOT_CHANGED.to_owned()), "{field}");
             assert_eq!(entry.get(), cipher, "{field}");
         }
         entry.save(&entry.login("new user", "new\nnotes", &[(0, "other", "x"), (1, "token", "new token")]));
-        for (secret, value) in [(&username, "new user"), (&notes, "new\nnotes"), (&custom, "new token")] {
+        for (secret, value) in [(&username, "new user"), (&notes, "new\nnotes")] {
             assert_eq!(link_state(&admin, secret), "vaultChanged");
             assert_eq!(get(secret), new(value));
         }
@@ -1357,30 +1348,24 @@ fn every_connected_value_reaches_the_machine() {
 
 #[test]
 #[ignore = "needs a server"]
-fn another_custom_field_is_not_taken_for_the_connected_one() {
+fn a_custom_field_reaches_the_machine_through_the_secret() {
     let (_, admin) = sign_up("nina");
     let org = &admin.orgs[0];
     let infra = admin.create_project(org, "infra").unwrap();
     let (_, token) = machine(&admin, org, &infra, false);
 
     let (key, wrapped) = new_entry_key(org, true);
-    let start = [(0, "token", "old"), (0, "other", "neighbour")];
-    let entry = Entry::add(&admin, org, key, wrapped, |entry| entry.login("user", "", &start));
-    let secret = entry.connect_field(&infra, "CUSTOM", "old", "custom", Some(("token", 0)));
+    let entry = Entry::add(&admin, org, key, wrapped, |entry| entry.login("user", "", &[(1, "token", "old")]));
+    let secret = entry.connect_field(&infra, "CUSTOM", "old", "custom", Some("token"));
     let get = || printed(&token, &["secret", "get", &secret.to_string()], "");
-    let save = |fields: &[(u8, &str, &str)]| entry.save(&entry.login("user", "", fields));
 
-    // Renamed to a name which is as long or longer when encrypted, swapped, and with a new neighbour
-    for fields in [
-        &[(0, "renam", "new"), (0, "other", "neighbour")][..],
-        &[(0, "a much longer name than before", "new"), (0, "other", "neighbour")],
-        &[(0, "other", "neighbour"), (0, "token", "new")],
-        &[(0, "token", "new"), (0, "other", "neighbour"), (0, "added", "x")],
-    ] {
-        save(fields);
-        assert_eq!(get(), ("old\n".to_owned(), outdated_warning(&secret)), "{fields:?}");
-    }
-    save(&[(0, "token", "new"), (0, "other", "neighbour")]);
+    entry.save(&entry.login("user", "", &[(1, "token", "new")]));
+    assert_eq!(link_state(&admin, &secret), "vaultChanged");
+    assert_eq!(get(), ("old\n".to_owned(), outdated_warning(&secret)));
+
+    // A person has the web vault open, which copies the value
+    let body = json!({ "value": encrypt("new", &org.key).unwrap(), "link": entry.link("custom", Some("token")) });
+    admin.client.put(&format!("/api/secrets/{secret}"), &body).unwrap();
     assert_eq!(get(), ("new\n".to_owned(), String::new()));
 }
 
@@ -1393,17 +1378,14 @@ fn a_value_which_was_kept_different_does_not_reach_the_machine() {
     let (_, token) = machine(&admin, org, &infra, false);
 
     let (key, wrapped) = new_entry_key(org, true);
-    let fields = [(1, "token", "in the vault")];
-    let entry = Entry::add(&admin, org, key, wrapped, |entry| entry.login("in the vault", "in the vault", &fields));
-    for (name, field, custom) in
-        [("USERNAME", "username", None), ("NOTES", "notes", None), ("CUSTOM", "custom", Some(("token", 0)))]
-    {
-        let secret = entry.connect_field(&infra, name, "of the machine", field, custom);
-        let mut link = entry.link(field, custom);
+    let entry = Entry::add(&admin, org, key, wrapped, |entry| entry.login("in the vault", "in the vault", &[]));
+    for (name, field) in [("USERNAME", "username"), ("NOTES", "notes")] {
+        let secret = entry.connect_field(&infra, name, "of the machine", field, None);
+        let mut link = entry.link(field, None);
         link["keptDifferent"] = true.into();
         admin.client.put(&format!("/api/secrets/{secret}"), &json!({ "link": link })).unwrap();
         // Only something else changes
-        let mut body = entry.login("in the vault", "in the vault", &fields);
+        let mut body = entry.login("in the vault", "in the vault", &[]);
         body["name"] = entry.seal("renamed").into();
         entry.save(&body);
         assert_eq!(link_state(&admin, &secret), "vaultChanged");
@@ -1560,29 +1542,6 @@ fn a_machine_needs_a_new_value_and_access_to_every_secret_of_the_password() {
     admin.client.put(&format!("/api/secrets/{other}"), &json!({ "link": null })).unwrap();
     assert_eq!(edit("third"), CHANGED_TOO);
     assert_eq!(entry.password(), "third");
-}
-
-#[test]
-#[ignore = "needs a server"]
-fn a_custom_field_which_is_gone_gives_no_value() {
-    let (_, admin) = sign_up("wendy");
-    let org = &admin.orgs[0];
-    let infra = admin.create_project(org, "infra").unwrap();
-    let (_, token) = machine(&admin, org, &infra, false);
-    let (key, wrapped) = new_entry_key(org, true);
-    let entry = Entry::add(&admin, org, key, wrapped, |entry| entry.login("user", "", &[(1, "token", "old")]));
-    let secret = entry.connect_field(&infra, "CUSTOM", "old", "custom", Some(("token", 0)));
-    let get = || printed(&token, &["secret", "get", &secret.to_string()], "");
-    entry.save(&entry.login("user", "", &[(1, "token", "new")]));
-    assert_eq!(get(), ("new\n".to_owned(), String::new()));
-
-    // Without a position, also if the entry didn't change since then
-    let mut link = entry.link("custom", Some(("token", 0)));
-    link["fieldPosition"] = Value::Null;
-    admin.client.put(&format!("/api/secrets/{secret}"), &json!({ "link": link })).unwrap();
-    assert_eq!(get(), ("old\n".to_owned(), outdated_warning(&secret)));
-    let seen = admin.client.get(&format!("/api/secrets/{secret}")).unwrap();
-    assert_eq!((&seen["link"]["state"], &seen["link"]["entryTouched"]), (&json!("vaultChanged"), &json!(true)));
 }
 
 #[test]

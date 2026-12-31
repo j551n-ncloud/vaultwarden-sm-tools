@@ -173,8 +173,12 @@ A secret can be connected to one of these values of a vault entry:
 ### Read a connected secret
 
 `vwsm secret get` and `vwsm run` give the new value of a changed vault entry to the machine immediately.
+This applies to the password, the username, the notes and the private key.
 This applies if the vault entry is in the organization of the secret and is not in the trash.
 The web vault can update the stored value of the secret later.
+
+A new value of a custom field reaches the machine only after an Owner or Admin opened the web vault.
+The server cannot read the names of custom fields. Thus it never sends the value of a custom field of the entry.
 
 In these cases, the machine does not get the new value:
 
@@ -184,18 +188,6 @@ In these cases, the machine does not get the new value:
 | The new value is empty. | All values |
 | A person selected "Keep the vault as it is" for this secret. | All values except the password |
 | The vault entry is in a personal vault. | All values |
-| A person renamed or moved the custom field, or added or removed a custom field. | Custom fields |
-
-WARNING: The server cannot read the names of custom fields.
-It only sees the number of fields, their types and the length of each encrypted name.
-Names of 1 to 15 characters have the same length for the server.
-A person can replace the connected field with a different field of the same type, or change the sequence of two fields.
-The server then sends the value of the field that is at this position now.
-This continues until an Owner or Admin who can see the entry opens the web vault. Other apps do not stop it.
-`vwsm` notices this and does not use the value. A program that uses the API directly can read it.
-Do not keep a value in a custom field of a connected entry if the machine account must not get it.
-
-After a change of the custom fields, open the web vault. New values then reach the machine again.
 
 The tool prints this warning on stderr if it cannot get the change of the vault entry:
 
