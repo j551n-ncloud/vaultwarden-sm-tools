@@ -26,8 +26,12 @@ async function unlock(page, org) {
 /** Also what `content()` doesn't have: the texts in input fields. */
 async function assertGone(page, texts) {
   await eventually(() => page.getByRole("dialog").count(), 0);
-  const fields = await page.locator("input, textarea").evaluateAll((all) => all.map((field) => field.value));
-  const left = [await page.content(), await page.locator("body").innerText(), ...fields].join("\n");
+  const read = async () => {
+    const fields = await page.locator("input, textarea").evaluateAll((all) => all.map((field) => field.value));
+    return [await page.content(), await page.locator("body").innerText(), ...fields].join("\n");
+  };
+  // After a logout the web vault reloads the page, which can interrupt the first read
+  const left = await read().catch(read);
   for (const text of texts) assert.ok(!left.includes(text), `still in the page: ${text}`);
 }
 

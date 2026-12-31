@@ -52,6 +52,19 @@ You must be an Owner or Admin of the organization.
 7. Store the token in a safe location. The tool cannot show it again.
 
 The tool asks for the master password and for the value of the secret.
+At the prompt for a value, type or paste one line only.
+The tool refuses several lines, and also a line that starts with `-----BEGIN`. It discards the rest of the input.
+For a value with several lines, for example a private key, use stdin: `vwsm admin create-secret <org> <project> KEY < file`.
+
+The tool refuses a machine account or a project that is not in the organization `<org>`.
+
+WARNING: The tokens of a machine account still work after an Owner or Admin leaves or loses the role.
+A token belongs to the machine account, not to the person.
+Do these steps for each machine account that the person could manage:
+
+1. Revoke all access tokens.
+2. Create new access tokens.
+3. Change the values that the person knew.
 
 | Task | Command |
 |---|---|
@@ -63,6 +76,8 @@ The tool asks for the master password and for the value of the secret.
 CAUTION: `vwsm admin empty-trash` deletes the secrets in the trash permanently. You cannot restore them.
 
 The command deletes only the secrets that it shows. If a person changes one of these secrets before you confirm, the server refuses the request.
+The tool sends 500 secrets in each request.
+If a later request fails, the error shows how many secrets are deleted already.
 
 ### Two-factor login
 
@@ -104,6 +119,7 @@ Use `vwsm run` instead.
 | Task | Command |
 |---|---|
 | Show the names and the dates of the last change, not the values | `vwsm secret list` |
+| Show the certificates that expire in the next 14 days or are expired | `vwsm secret list --expiring 14` |
 | Create a random secret, and do not print it | `vwsm secret create <project> API_KEY --generate` |
 | Replace a value with a random value | `vwsm secret edit <secret> --generate` |
 | Use a secret in a command | `vwsm run --env DB_PASSWORD -- docker compose config --quiet` |
@@ -115,23 +131,71 @@ Use `vwsm run` instead.
 
 1. Run `vwsm secret edit <secret> --value`. The tool asks for the new value.
 2. In a script, send the value through stdin: `<command> | vwsm secret edit <secret> --value`.
+   For a value with several lines, send a file: `vwsm secret edit <secret> --value < file`.
 3. Add `--exact` to keep the line break at the end of the value. The tool removes one line break without this option.
+   This also applies to a Windows line break.
 4. Add `--if-revision <date>` to prevent an overwrite. Use the date that `vwsm secret list` shows.
 
 The server refuses the change with error 409 if somebody changed the secret after that date.
 The tool only sends the parts that change. A new name does not change the value.
 
+## Certificate expiry dates
+
+A secret has an expiry date if its value contains a PEM certificate.
+A PEM certificate starts with `-----BEGIN CERTIFICATE-----`.
+The date is the earliest end date of all certificates in the value.
+The tool ignores a certificate that it cannot read.
+`vwsm secret list --expiring` shows a warning for each stored date that it cannot read.
+The tool encrypts the date and stores it each time it writes a value.
+
+`vwsm secret list --expiring <DAYS>` shows the certificates that expire in the next `<DAYS>` days.
+It also shows the expired certificates. The earliest date is first.
+Each line shows the ID, the expiry date and the name. The maximum value of `<DAYS>` is 3650.
+
+The command prints nothing and succeeds if it finds no certificate.
+You can use it in a scheduled job that sends a message.
+
+The command uses only stored dates.
+A value that was written without a date gets one when you write it again.
+
 ## Connected secrets
 
 A connected secret and its vault entry stay in sync.
 An Owner or Admin connects them in the web vault.
-This section is about the connection to the password of a vault entry.
+The vault entry is in the organization of the secret, or in the personal vault of an Owner or Admin.
+A connection to a personal entry only counts while that person is an Owner or Admin.
+A secret can be connected to one of these values of a vault entry:
+
+- the password, the username or the notes
+- a custom field
+- the private key of an SSH key entry
 
 ### Read a connected secret
 
-`vwsm secret get` and `vwsm run` give the new password of a changed vault entry to the machine immediately.
-This applies if the vault entry is in the same organization as the secret and is not in the trash.
+`vwsm secret get` and `vwsm run` give the new value of a changed vault entry to the machine immediately.
+This applies if the vault entry is in the organization of the secret and is not in the trash.
 The web vault can update the stored value of the secret later.
+
+In these cases, the machine does not get the new value:
+
+| Condition | Applies to |
+|---|---|
+| The secret and the vault entry both changed. | All values |
+| The new value is empty. | All values |
+| A person selected "Keep the vault as it is" for this secret. | All values except the password |
+| The vault entry is in a personal vault. | All values |
+| A person renamed or moved the custom field, or added or removed a custom field. | Custom fields |
+
+WARNING: The server cannot read the names of custom fields.
+It only sees the number of fields, their types and the length of each encrypted name.
+Names of 1 to 15 characters have the same length for the server.
+A person can replace the connected field with a different field of the same type, or change the sequence of two fields.
+The server then sends the value of the field that is at this position now.
+This continues until an Owner or Admin who can see the entry opens the web vault. Other apps do not stop it.
+`vwsm` notices this and does not use the value. A program that uses the API directly can read it.
+Do not keep a value in a custom field of a connected entry if the machine account must not get it.
+
+After a change of the custom fields, open the web vault. New values then reach the machine again.
 
 The tool prints this warning on stderr if it cannot get the change of the vault entry:
 
@@ -140,7 +204,6 @@ Warning: the secret <id> may be outdated. Its vault entry was changed, open the 
 ```
 
 The tool then gives the stored value of the secret. The output on stdout stays the same.
-This occurs, for example, if the secret and the vault entry both changed.
 
 1. Open the web vault.
 2. Update the secret or the vault entry.
@@ -153,18 +216,30 @@ An Owner or Admin sets the switch in the web vault. It is off by default.
 WARNING: With the switch on, the machine account can replace the password of a connected vault entry.
 Persons then get the new password from the vault.
 
-With the switch on, `vwsm secret edit --value`, `--generate` and `vwsm secret rollback` change both.
-The tool then prints `The vault entry was changed too.` on stderr.
+A machine account can change only the password of a vault entry. It cannot change the other values.
+`vwsm secret edit --value`, `--generate` and `vwsm secret rollback` change the secret.
+They change the vault entry too only if all of these conditions apply:
+
+| Condition for a change of the vault entry |
+|---|
+| The switch is on. |
+| The secret is connected to the password of an entry in the organization of the secret. |
+| The vault entry does not have a newer change than the secret. |
+| Nobody selected "Keep the vault as it is" for this secret in the web vault. |
+| The new value is not empty and has one line. |
+| The machine account can write every other secret that is connected to the same password. |
+
+The server cannot read the values, so it compares the encrypted text.
+`vwsm` encrypts each value again. The same password as before therefore also counts as a new value.
+
+CAUTION: The vault entry keeps only the last 5 old passwords.
+A machine that changes a password many times removes the older ones.
+
+After a change of the vault entry, the tool prints `The vault entry was changed too.` on stderr.
 The vault entry keeps the old password in its password history.
+The web vault then compares the secret and the vault entry once.
 
-In these cases, only the secret changes:
-
-- The switch is off.
-- The vault entry has a newer change than the secret.
-- A person selected "Keep the vault as it is" for this secret in the web vault.
-- The new value is empty or has more than one line.
-
-The tool then prints this text on stderr:
+If only the secret changes and it is connected, the tool prints this text on stderr:
 
 ```text
 The vault entry was not changed. Open the web vault to choose.
@@ -195,11 +270,12 @@ For Ansible, use the [lookup plugin](../ansible/README.md).
 The command does not start if a secret is missing or if a name occurs more than once.
 
 CAUTION: `--all` is less safe than `--env`. It gives the command every secret that the machine account can read.
-Each person or agent with write access then selects the names of the environment variables.
+With `--all`, whoever can write in the project can choose which variables the command gets.
 Some variables, for example `BASH_ENV`, can make a command run other code.
 The tool refuses the known names, but the list is not complete.
+This can mean that a person with write access can run commands in the job that uses `--all`.
 
-The tool also refuses these names with `--env`. Examples are `PATH`, `GIT_*`, `SSH_*`, `PYTHON*` and `*_PROXY`.
+The tool also refuses these names with `--env`. Examples are `PATH`, `GIT_*`, `SSH_*`, `PYTHON*`, `NPM_CONFIG_*` and `*_PROXY`.
 Give the secret a different name if the tool refuses it.
 
 A secret that the tool cannot decrypt causes a warning.
@@ -211,7 +287,7 @@ A process of the same user can read the environment of the agent, which contains
 
 ## Tests
 
-1. Run the unit tests: `cargo test --lib`.
+1. Run the tests that need no server: `cargo test`. They need `python3`.
 2. Set these environment variables for an empty test server:
 
    ```text

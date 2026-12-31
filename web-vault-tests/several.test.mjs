@@ -125,10 +125,13 @@ worldTest("a failure in the middle keeps what is saved and only repeats the rest
     });
   };
   const failed = "500 POST /api/organizations/<id>/secrets";
+  const submitFailed = "console: Async submit exception: [object Object]";
   const expectFailure = async () => {
     await toast(page, "Broken on purpose");
     await eventually(() => page.problems.includes(failed), true);
-    page.problems = page.problems.filter((problem) => problem !== failed && !problem.includes("Broken on purpose") && problem !== "console: Async submit exception: [object Object]");
+    // The form logs it too, sometimes only after the toast
+    await eventually(() => page.problems.includes(submitFailed), true);
+    page.problems = page.problems.filter((problem) => problem !== failed && !problem.includes("Broken on purpose") && problem !== submitFailed);
     await page.unrouteAll({ behavior: "wait" });
   };
 

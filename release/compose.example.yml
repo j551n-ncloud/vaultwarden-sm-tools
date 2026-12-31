@@ -1,0 +1,18 @@
+# Vaultwarden with the Secrets Manager. See README.md before you use it.
+services:
+  vaultwarden:
+    # The name that build.sh prints
+    image: vaultwarden-sm:1.38.0-1a2b3c4d-5e6f7a8b
+    container_name: vaultwarden
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8083:80"
+    environment:
+      DOMAIN: https://vault.example.com
+      SIGNUPS_ALLOWED: "false"
+      # Without the event log, nobody can see who read which secret
+      ORG_EVENTS_ENABLED: "true"
+      # Each time a machine reads a secret, this is one more row in the database
+      EVENTS_DAYS_RETAIN: "365"
+    volumes:
+      - ./data:/data

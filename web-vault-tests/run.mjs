@@ -1,4 +1,5 @@
-// Starts a Vaultwarden with an empty data folder, runs the tests against it and stops it again. See README.md.
+// Starts a Vaultwarden with an empty data folder, or a Docker image with one, runs the tests against it and stops it
+// again. See README.md.
 
 import { execFileSync, spawn } from "node:child_process";
 import { createWriteStream, mkdirSync, mkdtempSync, readFileSync, readdirSync } from "node:fs";
@@ -6,10 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
-for (const name of ["VAULTWARDEN", "WEB_VAULT_FOLDER", "PLAYWRIGHT_CORE", "CHROMIUM", "VWSM"]) {
+const { IMAGE: image, PORT: port = "8395" } = process.env;
+for (const name of ["PLAYWRIGHT_CORE", "VWSM", ...(image ? [] : ["VAULTWARDEN", "WEB_VAULT_FOLDER"])]) {
   if (!process.env[name]) throw new Error(`Set ${name}, see README.md`);
 }
-const port = process.env.PORT ?? "8395";
 const folder = process.env.WORK ?? mkdtempSync(join(tmpdir(), "web-vault-tests-"));
 const [data, home] = [join(folder, "data"), join(folder, "home")];
 for (const name of [data, home]) mkdirSync(name, { recursive: true });
@@ -23,19 +24,27 @@ execFileSync("openssl", [
   "-keyout", key, "-out", cert,
 ], { stdio: "ignore" });
 
+const settings = {
+  DATA_FOLDER: data, DOMAIN: server, ROCKET_PORT: port, ROCKET_TLS: `{certs="${cert}",key="${key}"}`, WEB_VAULT_ENABLED: "true",
+  SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true", PUSH_ENABLED: "false",
+  DISABLE_ICON_DOWNLOAD: "true", ICON_SERVICE: "internal", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
+  UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
+};
+const stdio = ["ignore", "pipe", "pipe"];
 const logFile = join(folder, "server.log");
-const vaultwarden = spawn(process.env.VAULTWARDEN, {
-  cwd: home,
-  // Nothing else from here, so that no setting of a real server gets in
-  env: {
-    PATH: "/usr/bin:/bin", HOME: home, DATA_FOLDER: data, DOMAIN: server, ROCKET_ADDRESS: "127.0.0.1", ROCKET_PORT: port,
-    ROCKET_TLS: `{certs="${cert}",key="${key}"}`, WEB_VAULT_ENABLED: "true", WEB_VAULT_FOLDER: process.env.WEB_VAULT_FOLDER,
-    SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true", PUSH_ENABLED: "false",
-    DISABLE_ICON_DOWNLOAD: "true", ICON_SERVICE: "internal", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
-    UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
-  },
-  stdio: ["ignore", "pipe", "pipe"],
-});
+const vaultwarden = image
+  ? spawn("docker", [
+      "run", "--rm", "--platform", process.env.PLATFORM ?? "linux/amd64", "--user", `${process.getuid()}:${process.getgid()}`,
+      // With the same paths as here
+      "-v", `${folder}:${folder}`, "-p", `127.0.0.1:${port}:${port}`,
+      ...Object.entries(settings).flatMap(([name, value]) => ["-e", `${name}=${value}`]), image,
+    ], { stdio })
+  : spawn(process.env.VAULTWARDEN, {
+      cwd: home,
+      // Nothing else from here, so that no setting of a real server gets in
+      env: { PATH: "/usr/bin:/bin", HOME: home, ROCKET_ADDRESS: "127.0.0.1", WEB_VAULT_FOLDER: process.env.WEB_VAULT_FOLDER, ...settings },
+      stdio,
+    });
 const log = createWriteStream(logFile);
 vaultwarden.stdout.pipe(log);
 vaultwarden.stderr.pipe(log);
@@ -50,7 +59,13 @@ try {
     await sleep(100);
   }
   const args = process.argv.slice(2);
-  if (!args.some((arg) => arg.endsWith(".mjs"))) args.push(join(import.meta.dirname, "*.test.mjs"));
+  if (!args.some((arg) => arg.endsWith(".mjs"))) {
+    const files = readdirSync(import.meta.dirname).filter((name) => name.endsWith(".test.mjs"));
+    // These open the database themselves, which only works on the same system
+    const left = image ? ["damaged.test.mjs", "events.test.mjs", "helpers.test.mjs"] : [];
+    if (left.length) console.log(`Left out with an image: ${left.join(", ")}`);
+    args.push(...files.filter((name) => !left.includes(name)).map((name) => join(import.meta.dirname, name)));
+  }
   // Each file has a browser of its own
   const tests = spawn(process.execPath, ["--test", "--test-concurrency=4", ...args], {
     env: { ...process.env, SM_SERVER: server, SM_DATA: data, SM_HOME: home, NODE_EXTRA_CA_CERTS: cert },

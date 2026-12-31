@@ -1,3 +1,6 @@
+// Printing goes through `out`, `warn` and `print_value`
+#![deny(clippy::print_stdout, clippy::print_stderr)]
+
 use std::{
     io::{IsTerminal, Write},
     process::ExitCode,
@@ -11,7 +14,7 @@ use uuid::Uuid;
 use vwsm::{
     api::{
         MAX_EVENTS, MachineSession, SecretList, UserSession, Vault, create_secret, delete_secret, edit_secret,
-        get_value, list_projects, list_secrets, list_versions, restore_version,
+        format_expiry, get_value, list_projects, list_secrets, list_versions, restore_version,
     },
     names::{printable, select},
     token::AccessToken,
@@ -62,7 +65,12 @@ enum Command {
 #[derive(Subcommand)]
 enum SecretCommand {
     /// List the ids, the dates of the last change and the names, without the values
-    List,
+    List {
+        /// Only certificates which run out in the next DAYS days or have run out already, the earliest first, with the
+        /// expiry date instead of the date of the last change
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(0..=3650))]
+        expiring: Option<u32>,
+    },
     /// Print the value. An AI agent should use `run` instead, or the value ends up in its context
     Get {
         #[arg(required = true, value_name = "ID")]
@@ -224,8 +232,33 @@ enum AdminCommand {
     },
 }
 
-fn main() -> Result<ExitCode> {
-    let cli = Cli::parse();
+/// Every line with something from the server goes through this one or [`warn`], which clean all of it: an id, a date or
+/// an error of the server could otherwise fake or hide output.
+#[allow(clippy::print_stdout)]
+fn out(line: &str) {
+    println!("{}", printable(line));
+}
+
+#[allow(clippy::print_stderr)]
+fn warn(line: &str) {
+    eprintln!("{}", printable(line));
+}
+
+/// Only for values, which have to stay exactly as they are.
+#[allow(clippy::print_stdout)]
+fn print_value(value: &str) {
+    println!("{value}");
+}
+
+fn main() -> ExitCode {
+    // In one line, since the server writes parts of it
+    command(Cli::parse()).unwrap_or_else(|error| {
+        warn(&format!("Error: {error:#}"));
+        ExitCode::FAILURE
+    })
+}
+
+fn command(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Admin(args) => admin(&cli.server, &args)?,
         Command::Secret(SecretCommand::Get {
@@ -241,7 +274,7 @@ fn main() -> Result<ExitCode> {
                 } else {
                     "read "
                 };
-                println!("{id}  {access}  {}", printable(&name));
+                out(&format!("{id}  {access}  {name}"));
             }
         }
         Command::Run {
@@ -259,15 +292,26 @@ fn main() -> Result<ExitCode> {
 
 fn login_machine(server: &str) -> Result<MachineSession> {
     // Only from the environment: arguments are visible to every process
-    let token = std::env::var("VWSM_ACCESS_TOKEN").context("VWSM_ACCESS_TOKEN is not set")?;
+    let token = match std::env::var("VWSM_ACCESS_TOKEN") {
+        Ok(token) => token,
+        // Not the error itself, it has the token in it
+        Err(std::env::VarError::NotUnicode(_)) => bail!("VWSM_ACCESS_TOKEN is not valid UTF-8"),
+        Err(std::env::VarError::NotPresent) => bail!("VWSM_ACCESS_TOKEN is not set"),
+    };
     MachineSession::login(server, &token.parse::<AccessToken>()?)
 }
 
 fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
     let (client, org) = (&session.client, &session.org);
     match command {
-        SecretCommand::List => {
-            print_secrets(&list_secrets(client, org, None)?);
+        SecretCommand::List {
+            expiring,
+        } => {
+            let list = list_secrets(client, org, None)?;
+            match expiring {
+                Some(days) => print_expiring(&list, days),
+                None => print_secrets(&list),
+            }
         }
         SecretCommand::Get {
             ids,
@@ -277,9 +321,9 @@ fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
             let values: Vec<_> = ids.iter().map(|id| value_of(session, id)).collect::<Result<_>>()?;
             if json {
                 let values = ids.iter().map(Uuid::to_string).zip(values.into_iter().map(Value::String));
-                println!("{}", Value::Object(values.collect()));
+                print_value(&Value::Object(values.collect()).to_string());
             } else {
-                println!("{}", values.concat());
+                print_value(&values.concat());
             }
         }
         SecretCommand::Create {
@@ -293,7 +337,7 @@ fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
             } else {
                 read_value(exact)?
             };
-            println!("{}", create_secret(client, org, Some(&project.to_string()), &name, &value)?);
+            out(&create_secret(client, org, Some(&project.to_string()), &name, &value)?);
         }
         SecretCommand::Edit {
             id,
@@ -317,7 +361,8 @@ fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
             id,
         } => {
             for version in list_versions(client, org, &id)? {
-                println!("{}  {}  {}", version.id, version.date, version.editor.as_deref().unwrap_or("unknown editor"));
+                let editor = version.editor.as_deref().unwrap_or("unknown editor");
+                out(&format!("{}  {}  {editor}", version.id, version.date));
             }
         }
         SecretCommand::Rollback {
@@ -335,9 +380,9 @@ fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
 fn value_of(session: &MachineSession, id: &Uuid) -> Result<String> {
     let (value, outdated) = get_value(&session.client, &session.org, id)?;
     if outdated {
-        eprintln!(
+        warn(&format!(
             "Warning: the secret {id} may be outdated. Its vault entry was changed, open the web vault to update it."
-        );
+        ));
     }
     Ok(value)
 }
@@ -345,26 +390,32 @@ fn value_of(session: &MachineSession, id: &Uuid) -> Result<String> {
 fn print_vault(vault: &Vault) {
     match vault {
         Vault::NotConnected => {}
-        Vault::Changed => eprintln!("The vault entry was changed too."),
-        Vault::NotChanged => eprintln!("The vault entry was not changed. Open the web vault to choose."),
+        Vault::Changed => warn("The vault entry was changed too."),
+        Vault::NotChanged => warn("The vault entry was not changed. Open the web vault to choose."),
     }
 }
 
 fn print_secrets(list: &SecretList) {
     for secret in &list.secrets {
-        println!(
-            "{}  {}  {}",
-            secret.id,
-            secret.revision.as_deref().unwrap_or("unknown date"),
-            printable(&secret.name)
-        );
+        let revision = secret.revision.as_deref().unwrap_or("unknown date");
+        out(&format!("{}  {revision}  {}", secret.id, secret.name));
+    }
+    warn_unreadable(list);
+}
+
+fn print_expiring(list: &SecretList, days: u32) {
+    for (date, secret) in list.expiring(Utc::now() + TimeDelta::days(days.into())) {
+        out(&format!("{}  {}  {}", secret.id, format_expiry(date), secret.name));
+    }
+    for secret in list.secrets.iter().filter(|secret| secret.bad_expiry) {
+        warn(&format!("Warning: the expiry date of the secret {} can't be read", secret.id));
     }
     warn_unreadable(list);
 }
 
 fn warn_unreadable(list: &SecretList) {
-    for id in &list.unreadable {
-        eprintln!("Warning: skipped the secret {id}, it can't be decrypted");
+    for secret in &list.unreadable {
+        warn(&format!("Warning: skipped the secret {}, it can't be decrypted", secret.id));
     }
 }
 
@@ -408,20 +459,20 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
     match &args.command {
         AdminCommand::Orgs => {
             for org in &session.orgs {
-                println!("{}  {}", org.id, printable(&org.name));
+                out(&format!("{}  {}", org.id, org.name));
             }
         }
         AdminCommand::CreateProject {
             org,
             name,
         } => {
-            println!("{}", session.create_project(session.org(&org.to_string())?, name)?);
+            out(&session.create_project(session.org(&org.to_string())?, name)?);
         }
         AdminCommand::ListProjects {
             org,
         } => {
             for (id, name, _) in list_projects(&session.client, session.org(&org.to_string())?)? {
-                println!("{id}  {}", printable(&name));
+                out(&format!("{id}  {name}"));
             }
         }
         AdminCommand::RenameProject {
@@ -440,7 +491,7 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
         } => {
             let org = session.org(&org.to_string())?;
             let value = read_value(*exact)?;
-            println!("{}", create_secret(&session.client, org, Some(&project.to_string()), name, &value)?);
+            out(&create_secret(&session.client, org, Some(&project.to_string()), name, &value)?);
         }
         AdminCommand::CreateMachine {
             org,
@@ -449,13 +500,13 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             write,
         } => {
             let org = session.org(&org.to_string())?;
-            println!("{}", session.create_machine(org, name, &[(&project.to_string(), *write)])?);
+            out(&session.create_machine(org, name, &[(&project.to_string(), *write)])?);
         }
         AdminCommand::ListMachines {
             org,
         } => {
             for (id, name) in session.list_machines(session.org(&org.to_string())?)? {
-                println!("{id}  {}", printable(&name));
+                out(&format!("{id}  {name}"));
             }
         }
         AdminCommand::RenameMachine {
@@ -474,7 +525,7 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
         } => {
             let expires_at = expires_days.map(|days| Utc::now() + TimeDelta::days(days.into()));
             let org = session.org(&org.to_string())?;
-            println!("{}", session.create_token(org, &machine.to_string(), name, expires_at)?);
+            out(&session.create_token(org, &machine.to_string(), name, expires_at)?.to_string());
         }
         AdminCommand::ListTokens {
             org,
@@ -482,7 +533,7 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
         } => {
             for token in session.list_tokens(session.org(&org.to_string())?, &machine.to_string())? {
                 let expires_at = token.expires_at.as_deref().unwrap_or("never expires");
-                println!("{}  {expires_at}  {}", token.id, printable(&token.name));
+                out(&format!("{}  {expires_at}  {}", token.id, token.name));
             }
         }
         AdminCommand::Trash {
@@ -510,14 +561,14 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             let start = now - TimeDelta::days((*days).into());
             let events = session.events(session.org(&org.to_string())?, start, end)?;
             if events.is_empty() {
-                eprintln!("No events. The server may have them turned off.");
+                warn("No events. The server may have them turned off.");
             }
             if events.len() >= MAX_EVENTS {
-                eprintln!("The server only returns the newest {MAX_EVENTS} events, there may be older ones.");
+                warn(&format!("The server only returns the newest {MAX_EVENTS} events, there may be older ones."));
             }
             for event in events {
                 let ids: Vec<String> = event.ids.iter().map(|(field, id)| format!("{field}={id}")).collect();
-                println!("{}  {} {}  {}", event.date, event.kind, event.description(), ids.join(" "));
+                out(&format!("{}  {} {}  {}", event.date, event.kind, event.description(), ids.join(" ")));
             }
         }
         AdminCommand::RevokeToken {
@@ -534,22 +585,21 @@ fn empty_trash(session: &UserSession, org: &str, yes: bool) -> Result<()> {
     let org = session.org(org)?;
     let trash = session.trash(org)?;
     if trash.secrets.is_empty() && trash.unreadable.is_empty() {
-        eprintln!("The trash is empty.");
+        warn("The trash is empty.");
         return Ok(());
     }
-    eprintln!("This deletes {} secrets for good:", trash.secrets.len() + trash.unreadable.len());
+    warn(&format!("This deletes {} secrets for good:", trash.secrets.len() + trash.unreadable.len()));
     for secret in &trash.secrets {
-        eprintln!("{}  {}", secret.id, printable(&secret.name));
+        warn(&format!("{}  {}", secret.id, secret.name));
     }
-    for id in &trash.unreadable {
-        eprintln!("{id}  (can't be decrypted)");
+    for secret in &trash.unreadable {
+        warn(&format!("{}  (can't be decrypted)", secret.id));
     }
     if !yes {
         if !std::io::stdin().is_terminal() {
             bail!("Nothing was deleted: without a terminal, use --yes")
         }
-        eprint!("Type \"yes\" to delete them: ");
-        std::io::stderr().flush()?;
+        std::io::stderr().write_all(b"Type \"yes\" to delete them: ")?;
         let mut answer = String::new();
         std::io::stdin().read_line(&mut answer)?;
         if answer.trim() != "yes" {
@@ -564,7 +614,5 @@ fn read_value(exact: bool) -> Result<String> {
     if !std::io::stdin().is_terminal() {
         return value::read(std::io::stdin().lock(), exact);
     }
-    let value = rpassword::prompt_password("Value: ")?;
-    value::check_len(value.len())?;
-    Ok(value)
+    value::prompt()
 }

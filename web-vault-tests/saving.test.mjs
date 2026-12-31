@@ -6,6 +6,7 @@ import { signUp, vwsm } from "./helpers.mjs";
 import { button, choose, dialog, eventually, field, main, menu, names, open, openEntry, rows, toast, vaultTests } from "./page.mjs";
 
 const BROKEN = "Broken on purpose";
+const SUBMIT_FAILED = "console: Async submit exception: [object Object]";
 
 const alice = await signUp("Alice", { orgs: ["Secrets", "Projects", "Machines", "Versions"] });
 const [secrets, projects, machines, versions] = alice.orgs;
@@ -38,12 +39,15 @@ async function tryToClose(page, opened) {
   await page.keyboard.press("Escape");
 }
 
+/** A form logs its failure too, sometimes only after the toast. Wait for it before the problems are cleared. */
+const submitLogged = (page) => eventually(() => page.problems.includes(SUBMIT_FAILED), true);
+
 /** A failure is logged, and nothing else may go wrong. */
 async function expectFailure(page, request) {
   const failed = `500 ${request}`;
   // Playwright can tell about the answer after the page has shown it
   await eventually(() => page.problems.includes(failed), true);
-  page.problems = page.problems.filter((problem) => problem !== failed && !problem.includes(BROKEN) && problem !== "console: Async submit exception: [object Object]");
+  page.problems = page.problems.filter((problem) => problem !== failed && !problem.includes(BROKEN) && problem !== SUBMIT_FAILED);
 }
 
 /** Fails at first, then saves with a double click while the answer takes long. */
@@ -62,6 +66,7 @@ async function failThenSave(page, { opened, method, path, typed, logged, submit 
   assert.deepEqual(await values(), before);
   assert.equal(held.sent.length, 1);
   await held.end();
+  await submitLogged(page);
   await expectFailure(page, logged);
 
   held = await hold(page, method, path);
@@ -152,6 +157,7 @@ vaultTest("a machine account, also when only a part of the change was saved", {}
   rename.fail();
   await toast(page, BROKEN);
   assert.equal(await field(opened, "Machine account name").inputValue(), "renamed");
+  await submitLogged(page);
   await expectFailure(page, "PUT /api/service-accounts/<id>");
   await rename.end();
   await button(opened, "Save").click();

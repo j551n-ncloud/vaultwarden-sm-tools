@@ -19,7 +19,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::{
-    names::printable,
+    certificate,
     token::{AccessToken, Seed},
 };
 
@@ -173,7 +173,7 @@ fn login_error(status: StatusCode, json: &Value, form: &[(&str, &str)]) -> Strin
     if has_secret {
         "The login was refused".to_owned()
     } else {
-        printable(message)
+        message.to_owned()
     }
 }
 
@@ -227,7 +227,7 @@ fn parse(path: &str, mut response: ureq::http::Response<ureq::Body>) -> Result<V
     }
     let json: Value = json.unwrap_or(Value::Null);
     let message = json["message"].as_str().or(json["ErrorModel"]["Message"].as_str()).unwrap_or("no message");
-    bail!("{path}: {} {}", status.as_u16(), printable(message))
+    bail!("{path}: {} {message}", status.as_u16())
 }
 
 /// The address without the slash at the end, and whether it is this computer. Anything else has to use https, since the
@@ -282,6 +282,19 @@ fn format_date(date: DateTime<Utc>) -> String {
     date.to_rfc3339_opts(SecondsFormat::Micros, true)
 }
 
+/// How an expiry date is stored and shown.
+pub fn format_expiry(date: DateTime<Utc>) -> String {
+    date.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The server can't read a value, so whoever writes one also writes when its certificate runs out.
+fn add_expiry_date(body: &mut Value, value: &str, key: &SymmetricCryptoKey) -> Result<()> {
+    if let Some(date) = certificate::expiry(value) {
+        body["expiryDate"] = encrypt(&format_expiry(date), key)?.into();
+    }
+    Ok(())
+}
+
 pub fn decrypt(value: &str, key: &SymmetricCryptoKey) -> Result<String> {
     let value: EncString = value.parse()?;
     Ok(value.decrypt_with_key(key)?)
@@ -291,7 +304,7 @@ pub fn encrypt(value: &str, key: &SymmetricCryptoKey) -> Result<String> {
     Ok(value.encrypt_with_key(key)?.to_string())
 }
 
-/// The key the password of a connected vault entry is encrypted with: its own one, or else the organization key.
+/// The key the values of a connected vault entry are encrypted with: its own one, or else the organization key.
 fn entry_key(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<SymmetricCryptoKey> {
     let wrapped = match &entry["key"] {
         Value::Null => return Some(org_key.clone()),
@@ -299,6 +312,19 @@ fn entry_key(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<SymmetricCry
     };
     let key: Vec<u8> = wrapped.decrypt_with_key(org_key).ok()?;
     SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(key)).ok()
+}
+
+/// What the connected vault entry has now, if the server sent it and it can be used.
+fn entry_value(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<String> {
+    let key = entry_key(entry, org_key)?;
+    // The server can't read the names of custom fields, so it may have sent another field than the connected one
+    if !entry["name"].is_null() || !entry["knownName"].is_null() {
+        let name = decrypt(entry["name"].as_str()?, &key).ok()?;
+        if name != decrypt(entry["knownName"].as_str()?, org_key).ok()? {
+            return None;
+        }
+    }
+    decrypt(entry["value"].as_str()?, &key).ok().filter(|value| !value.is_empty())
 }
 
 /// The new value for the connected vault entry too, if the server lets this machine write it. With the revision of the
@@ -415,7 +441,18 @@ impl UserSession {
         Ok(text(&project, "id")?.to_owned())
     }
 
+    /// For what the server finds by its id alone, while what is sent is encrypted with the key of the organization. With
+    /// an id of another organization, that would be the wrong key, and a token would even carry it to that machine.
+    fn check_in_org(&self, org: &Org, list: &str, id: &str, what: &str) -> Result<()> {
+        let answer = self.client.get(&format!("/api/organizations/{}/{list}", org.id))?;
+        if !data(&answer)?.iter().any(|item| item["id"] == id) {
+            bail!("There is no {what} {id} in the organization {}", org.id)
+        }
+        Ok(())
+    }
+
     pub fn rename_project(&self, org: &Org, project: &str, name: &str) -> Result<()> {
+        self.check_in_org(org, "projects", project, "project")?;
         self.client.put(&format!("/api/projects/{project}"), &json!({ "name": encrypt(name, &org.key)? }))?;
         Ok(())
     }
@@ -431,6 +468,7 @@ impl UserSession {
     }
 
     pub fn rename_machine(&self, org: &Org, machine: &str, name: &str) -> Result<()> {
+        self.check_in_org(org, "service-accounts", machine, "machine account")?;
         self.client.put(&format!("/api/service-accounts/{machine}"), &json!({ "name": encrypt(name, &org.key)? }))?;
         Ok(())
     }
@@ -462,6 +500,7 @@ impl UserSession {
         name: &str,
         expires_at: Option<DateTime<Utc>>,
     ) -> Result<AccessToken> {
+        self.check_in_org(org, "service-accounts", machine, "machine account")?;
         let seed = Seed::random();
         let (payload, key) = seed.wrap(&org.key)?;
         let body = json!({
@@ -495,14 +534,23 @@ impl UserSession {
     /// Deletes these secrets for good. If one of them isn't in the trash or was changed since then, the server deletes
     /// none of that request.
     pub fn empty_trash(&self, org: &Org, trash: &SecretList) -> Result<()> {
-        let seen = trash.secrets.iter().map(|secret| match &secret.revision {
-            Some(revision) => json!({ "id": secret.id, "revisionDate": revision }),
-            None => json!(secret.id),
-        });
-        let secrets: Vec<Value> = seen.chain(trash.unreadable.iter().map(|id| json!(id))).collect();
+        let seen = trash.secrets.iter().map(|secret| (&secret.id, &secret.revision));
+        let secrets = seen
+            .chain(trash.unreadable.iter().map(|secret| (&secret.id, &secret.revision)))
+            .map(|(id, revision)| {
+                let revision = revision.as_ref().ok_or_else(|| anyhow!("The answer has no revisionDate"))?;
+                Ok(json!({ "id": id, "revisionDate": revision }))
+            })
+            .collect::<Result<Vec<_>>>()?;
         // What the server accepts at once
-        for secrets in secrets.chunks(500) {
-            self.client.post(&format!("/api/secrets/{}/trash/empty", org.id), &json!(secrets))?;
+        let mut deleted = 0;
+        for chunk in secrets.chunks(500) {
+            let mut result = self.client.post(&format!("/api/secrets/{}/trash/empty", org.id), &json!(chunk));
+            if deleted > 0 {
+                result = result.with_context(|| format!("{deleted} of {} secrets are deleted already", secrets.len()));
+            }
+            result?;
+            deleted += chunk.len();
         }
         Ok(())
     }
@@ -625,7 +673,7 @@ impl MachineSession {
 pub struct Secret {
     pub id: String,
     pub name: String,
-    /// Missing in lists. The password of the connected vault entry, if that one is newer and the server sent it
+    /// Missing in lists. The one of the connected vault entry, if that is newer and the server sent it
     pub value: Option<String>,
     /// The vault entry was changed, and `value` doesn't have that change
     pub outdated: bool,
@@ -633,6 +681,10 @@ pub struct Secret {
     pub project: Option<String>,
     /// When it was last changed, as the server wrote it
     pub revision: Option<String>,
+    /// When the certificate in the value runs out, as whoever wrote the value saw it
+    pub expiry: Option<DateTime<Utc>>,
+    /// There is a stored date, but it can't be decrypted or isn't written as it has to be
+    pub bad_expiry: bool,
 }
 
 impl Secret {
@@ -645,8 +697,9 @@ impl Secret {
         let optional = |name: &str| json[name].as_str().map(|value| decrypt(value, key)).transpose();
         let stored = optional("value")?;
         let entry = &json["vaultEntry"];
-        let vault = entry["password"].as_str().and_then(|password| decrypt(password, &entry_key(entry, key)?).ok());
-        let outdated = vault.is_none() && (json["outdated"] == true || !entry["password"].is_null());
+        let vault = entry_value(entry, key);
+        let outdated = vault.is_none() && (json["outdated"] == true || !entry["value"].is_null());
+        let expiry = optional("expiryDate").ok().flatten().and_then(|date| certificate::parse_date(&date));
         Ok(Self {
             id: id.to_owned(),
             name: decrypt(text(json, "key")?, key)?,
@@ -655,18 +708,38 @@ impl Secret {
             note: optional("note")?,
             project: json["projects"][0]["id"].as_str().map(str::to_owned),
             revision: json["revisionDate"].as_str().map(str::to_owned),
+            expiry,
+            // It doesn't break the list, but whoever waits for that date has to know
+            bad_expiry: expiry.is_none() && !json["expiryDate"].is_null(),
         })
     }
 }
 
 pub struct SecretList {
     pub secrets: Vec<Secret>,
-    /// Ids of the ones which can't be decrypted. Everybody with write access can create one, so it must not break the
-    /// list for the others
-    pub unreadable: Vec<String>,
+    /// The ones which can't be decrypted. Everybody with write access can create one, so it must not break the list for
+    /// the others
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// What is known of a secret which can't be decrypted, and needed to delete it for good.
+pub struct Unreadable {
+    pub id: String,
+    pub revision: Option<String>,
 }
 
 impl SecretList {
+    /// The ones with a certificate which runs out until then or has run out already, the earliest first.
+    pub fn expiring(&self, until: DateTime<Utc>) -> Vec<(DateTime<Utc>, &Secret)> {
+        let mut expiring: Vec<_> = self
+            .secrets
+            .iter()
+            .filter_map(|secret| Some((secret.expiry.filter(|date| *date <= until)?, secret)))
+            .collect();
+        expiring.sort_by_key(|(date, _)| *date);
+        expiring
+    }
+
     /// The project is compared before anything is decrypted, so another project can't get in the way.
     fn from_json(list: &Value, key: &SymmetricCryptoKey, project: Option<&Uuid>) -> Result<Self> {
         let project = project.map(Uuid::to_string);
@@ -681,7 +754,10 @@ impl SecretList {
             }
             match Secret::from_json(json, key) {
                 Ok(secret) => result.secrets.push(secret),
-                Err(_) => result.unreadable.push(text(json, "id")?.to_owned()),
+                Err(_) => result.unreadable.push(Unreadable {
+                    id: text(json, "id")?.to_owned(),
+                    revision: json["revisionDate"].as_str().map(str::to_owned),
+                }),
             }
         }
         Ok(result)
@@ -706,6 +782,7 @@ pub fn edit_secret(
     }
     if let Some(value) = value {
         body["value"] = encrypt(value, &org.key)?.into();
+        add_expiry_date(&mut body, value, &org.key)?;
         let secret = client.get(&format!("/api/secrets/{id}"))?;
         if let Some(password) = vault_password(&secret, &org.key, value)? {
             body["vaultPassword"] = password;
@@ -780,12 +857,13 @@ pub fn list_projects(client: &Client, org: &Org) -> Result<Vec<(String, String, 
 }
 
 pub fn create_secret(client: &Client, org: &Org, project: Option<&str>, name: &str, value: &str) -> Result<String> {
-    let body = json!({
+    let mut body = json!({
         "key": encrypt(name, &org.key)?,
         "value": encrypt(value, &org.key)?,
         "note": encrypt("", &org.key)?,
         "projectIds": project.into_iter().collect::<Vec<_>>(),
     });
+    add_expiry_date(&mut body, value, &org.key)?;
     let secret = client.post(&format!("/api/organizations/{}/secrets", org.id), &body)?;
     Ok(text(&secret, "id")?.to_owned())
 }
@@ -924,14 +1002,14 @@ mod tests {
     }
 
     /// Like the server sends it: the own key of the entry wrapped with the organization key, or null.
-    fn entry(org: &Org, own: Option<&SymmetricCryptoKey>, password: Option<&str>, may_change: bool) -> Value {
+    fn entry(org: &Org, own: Option<&SymmetricCryptoKey>, value: Option<&str>, may_change: bool) -> Value {
         let wrapped = own.map(|key| {
             let bytes = data_encoding::BASE64.decode(key.to_base64().to_string().as_bytes()).unwrap();
             (&BitwardenLegacyKeyBytes::from(bytes)).encrypt_with_key(&org.key).unwrap().to_string()
         });
-        let password = password.map(|password| encrypt(password, own.unwrap_or(&org.key)).unwrap());
+        let value = value.map(|value| encrypt(value, own.unwrap_or(&org.key)).unwrap());
         json!({
-            "password": password, "key": wrapped, "mayChange": may_change,
+            "value": value, "name": null, "knownName": null, "key": wrapped, "mayChange": may_change,
             "revisionDate": "2026-12-31T01:02:03.000004Z",
         })
     }
@@ -944,7 +1022,7 @@ mod tests {
     }
 
     #[test]
-    fn the_password_of_the_vault_entry_replaces_the_value() {
+    fn the_value_of_the_vault_entry_replaces_the_stored_one() {
         let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
         let read = |answer: Value| {
             let (client, server) = ok(&[answer]);
@@ -962,8 +1040,13 @@ mod tests {
         assert_eq!(read(secret(&org, "old", true, Value::Null)), old(true));
         assert_eq!(read(secret(&org, "old", true, entry(&org, Some(&own), None, false))), old(true));
 
-        // Neither the password nor the key can be decrypted
-        for (field, broken) in [("password", "2.x"), ("key", "2.x"), ("key", &encrypt("short", &org.key).unwrap())] {
+        // An empty one counts as none, also if the server doesn't call the secret outdated
+        for outdated in [true, false] {
+            assert_eq!(read(secret(&org, "old", outdated, entry(&org, Some(&own), Some(""), false))), old(true));
+        }
+
+        // Neither the value nor the key can be decrypted
+        for (field, broken) in [("value", "2.x"), ("key", "2.x"), ("key", &encrypt("short", &org.key).unwrap())] {
             let mut broken_entry = entry(&org, Some(&own), Some("new"), false);
             broken_entry[field] = broken.into();
             assert_eq!(read(secret(&org, "old", true, broken_entry)), old(true), "{field} {broken}");
@@ -971,6 +1054,96 @@ mod tests {
         let mut not_a_string = entry(&org, None, Some("new"), false);
         not_a_string["key"] = 1.into();
         assert_eq!(read(secret(&org, "old", true, not_a_string)), old(true));
+    }
+
+    #[test]
+    fn a_custom_field_is_only_used_with_the_connected_name() {
+        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
+        for key in [Some(&own), None] {
+            let entry_key = key.unwrap_or(&org.key);
+            let read = |name: Value, known_name: Value| {
+                let mut entry = entry(&org, key, Some("new"), false);
+                entry["name"] = name;
+                entry["knownName"] = known_name;
+                let (client, server) = ok(&[secret(&org, "old", true, entry)]);
+                let value = get_value(&client, &org, &id).unwrap();
+                server.join().unwrap();
+                value
+            };
+            let name = |name: &str| json!(encrypt(name, entry_key).unwrap());
+            let known = |name: &str| json!(encrypt(name, &org.key).unwrap());
+            assert_eq!(read(name("token"), known("token")), ("new".to_owned(), false));
+            for (name, known_name) in [
+                (name("other"), known("token")),
+                (name("Token"), known("token")),
+                (name("token"), Value::Null),
+                (Value::Null, known("token")),
+                (json!("2.x"), known("token")),
+                (name("token"), json!("2.x")),
+                (json!(1), json!(1)),
+            ] {
+                assert_eq!(read(name, known_name), ("old".to_owned(), true));
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_with_a_certificate_gets_its_date() {
+        let (org, id) = (org(), Uuid::from_u128(1));
+        let certificate = include_str!("../tests/certs/rsa.pem");
+        let date = |body: &Value| body["expiryDate"].as_str().map(|date| decrypt(date, &org.key).unwrap());
+        for (value, expected) in [(certificate, Some("2027-03-01T12:00:00Z")), ("password", None)] {
+            let (client, server) = ok(&[json!({ "id": "new" })]);
+            create_secret(&client, &org, None, "NAME", value).unwrap();
+            assert_eq!(date(&server.join().unwrap()[0].1).as_deref(), expected);
+
+            let (client, server) = ok(&[json!({}), json!({})]);
+            edit_secret(&client, &org, &id, None, Some(value), None).unwrap();
+            assert_eq!(date(&server.join().unwrap()[1].1).as_deref(), expected);
+        }
+    }
+
+    #[test]
+    fn only_certificates_which_run_out_are_expiring_the_earliest_first() {
+        let key = org().key;
+        let secret =
+            |name: &str, date: Value| json!({ "id": name, "key": encrypt(name, &key).unwrap(), "expiryDate": date });
+        let date = |date: &str| json!(encrypt(date, &key).unwrap());
+        let list = json!({ "secrets": [
+            secret("later", date("2027-01-02T00:00:00Z")),
+            secret("soon", date("2027-01-01T00:00:00Z")),
+            secret("no date", Value::Null),
+            secret("run out", date("2000-01-01T00:00:00Z")),
+            secret("not a date", date("tomorrow")),
+            secret("not encrypted", json!("2000-01-01T00:00:00Z")),
+            secret("wrong key", json!(encrypt("2000-01-01T00:00:00Z", &new_key()).unwrap())),
+            secret("offset", date("2000-01-01T00:00:00+00:00")),
+            secret("lower case", date("2000-01-01t00:00:00z")),
+            secret("leap second", date("2000-01-01T00:00:60Z")),
+            secret("no such day", date("2001-02-29T00:00:00Z")),
+            secret("no text", json!(1)),
+        ] });
+        let list = SecretList::from_json(&list, &key, None).unwrap();
+        // A date which can't be read doesn't break the list
+        assert_eq!((list.secrets.len(), list.unreadable.len()), (12, 0));
+        let bad: Vec<_> = list.secrets.iter().filter(|secret| secret.bad_expiry).map(|secret| &*secret.name).collect();
+        assert_eq!(
+            bad,
+            [
+                "not a date",
+                "not encrypted",
+                "wrong key",
+                "offset",
+                "lower case",
+                "leap second",
+                "no such day",
+                "no text"
+            ]
+        );
+        let expiring = list.expiring("2027-01-01T00:00:00Z".parse().unwrap());
+        let shown: Vec<_> = expiring.iter().map(|(date, secret)| (&*secret.name, format_expiry(*date))).collect();
+        let expected = [("run out", "2000-01-01T00:00:00Z"), ("soon", "2027-01-01T00:00:00Z")];
+        assert_eq!(shown, expected.map(|(name, date)| (name, date.to_owned())));
     }
 
     #[test]
@@ -1032,6 +1205,62 @@ mod tests {
         let (client, server) = ok(&[secret(&org, "old", false, Value::Null), json!({ "connected": true })]);
         assert_eq!(restore_version(&client, &org, &id, &version).unwrap(), Vault::NotChanged);
         assert_eq!(server.join().unwrap()[1].1, json!({ "versionId": version }));
+    }
+
+    #[test]
+    fn emptying_the_trash_sends_the_revision_of_every_secret() {
+        let org = org();
+        let revision = "2026-12-31T01:02:03.000004Z";
+        let list = json!({ "secrets": (0..501).map(|number| {
+            let name = if number == 0 { "2.x".to_owned() } else { encrypt("NAME", &org.key).unwrap() };
+            json!({ "id": number.to_string(), "key": name, "revisionDate": revision })
+        }).collect::<Vec<_>>() });
+        let trash = SecretList::from_json(&list, &org.key, None).unwrap();
+        assert_eq!(trash.unreadable.len(), 1);
+
+        let changed = http("409 Conflict", "", &json!({ "message": "changed" }));
+        for (responses, error) in [
+            (vec![http("200 OK", "", &Value::Null), changed.clone()], "500 of 501 secrets are deleted already: "),
+            (vec![changed], ""),
+        ] {
+            let (client, server) = answers(responses);
+            let session = UserSession {
+                client,
+                orgs: Vec::new(),
+            };
+            let result = session.empty_trash(&org, &trash).unwrap_err();
+            assert_eq!(format!("{result:#}"), format!("{error}/api/secrets/org/trash/empty: 409 changed"));
+            // The unreadable one is at the end
+            let requests = server.join().unwrap();
+            let sent: Vec<_> = requests.iter().flat_map(|(_, body)| body.as_array().unwrap()).collect();
+            assert!(sent.iter().all(|secret| secret["revisionDate"] == revision));
+            if !error.is_empty() {
+                assert_eq!(sent[500]["id"], "0");
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_of_another_organization_is_refused_before_anything_is_encrypted_for_it() {
+        let org = org();
+        let other = json!({ "data": [{ "id": "mine" }] });
+        type Call = fn(&UserSession, &Org) -> Result<()>;
+        let calls: [(&str, Call); 3] = [
+            ("projects", |session, org| session.rename_project(org, "theirs", "name")),
+            ("service-accounts", |session, org| session.rename_machine(org, "theirs", "name")),
+            ("service-accounts", |session, org| session.create_token(org, "theirs", "name", None).map(drop)),
+        ];
+        for (list, call) in calls {
+            // Only the list is asked for: the test server doesn't answer a second request
+            let (client, server) = ok(std::slice::from_ref(&other));
+            let session = UserSession {
+                client,
+                orgs: Vec::new(),
+            };
+            let error = call(&session, &org).unwrap_err().to_string();
+            assert!(error.starts_with("There is no ") && error.ends_with(" theirs in the organization org"), "{error}");
+            assert_eq!(server.join().unwrap()[0].0, format!("get /api/organizations/org/{list} http/1.1"));
+        }
     }
 
     fn org() -> Org {
@@ -1165,9 +1394,10 @@ mod tests {
 
         let all = SecretList::from_json(&list, &key, None).unwrap();
         assert_eq!(names(&all), ["good"]);
-        assert_eq!(all.unreadable, ["wrong key", "garbage", "elsewhere"]);
+        let unreadable = |list: &SecretList| list.unreadable.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(unreadable(&all), ["wrong key", "garbage", "elsewhere"]);
         let filtered = SecretList::from_json(&list, &key, Some(&mine)).unwrap();
         assert_eq!(names(&filtered), ["good"]);
-        assert_eq!(filtered.unreadable, ["wrong key", "garbage"]);
+        assert_eq!(unreadable(&filtered), ["wrong key", "garbage"]);
     }
 }

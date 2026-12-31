@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { PASSWORD, signUp } from "./helpers.mjs";
+import { PASSWORD, SERVER, signUp } from "./helpers.mjs";
 import { button, field, login, newPage, open, rows } from "./page.mjs";
 
 /** Somebody of their own for each test, since every opened vault looks at all secrets of the organization. */
@@ -23,17 +23,24 @@ async function setUp() {
   return { nora, org, project, token, trusted, connected };
 }
 
-/** `openVault` opens the web vault like somebody after a while. Everything which goes wrong in it fails the test. */
+/**
+ * `openVault` opens the web vault like somebody after a while, `closeVault` makes sure that nothing happens in it until
+ * then. Everything which goes wrong in it fails the test.
+ */
 export const worldTest = (name, run) =>
   test(name, { timeout: 90_000 }, async (context) => {
     const world = await setUp();
     const page = await newPage();
     context.after(() => page.context().close());
+    let loggedIn = false;
+    const closeVault = () => page.goto("about:blank");
     const openVault = async () => {
-      if (page.url() === "about:blank") {
+      if (!loggedIn) {
         await login(page, world.nora);
+        loggedIn = true;
       } else {
-        await page.reload();
+        // Not both, a reload while it starts is an error in the console
+        await (page.url() === "about:blank" ? page.goto(SERVER) : page.reload());
         await field(page, "Master password").fill(PASSWORD);
         await button(page, "Unlock").click();
         await page.waitForURL((url) => !url.hash.startsWith("#/lock"));
@@ -41,7 +48,7 @@ export const worldTest = (name, run) =>
       await open(page, world.org, "secrets");
     };
     try {
-      await run({ ...world, page, openVault });
+      await run({ ...world, page, openVault, closeVault });
       assert.deepEqual(page.problems, []);
     } catch (error) {
       const file = `${process.env.SM_HOME}/../failed-${name.replaceAll(/\W+/g, "-")}.png`;

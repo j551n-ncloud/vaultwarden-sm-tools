@@ -110,6 +110,7 @@ class Account {
   /**
    * A login in the vault, as the apps create it: with a key of its own, unless `ownKey` is false like for old entries.
    * `fields` has the values of hidden custom fields by their names. With `org` it is in the first collection of that one.
+   * With a `privateKey` it is an SSH key, which also has a `publicKey` and a `fingerprint`.
    */
   async createEntry(name, { org, ownKey = true, reprompt = false, ...content } = {}) {
     const entry = new Entry(this, org?.key ?? this.userKey, ownKey);
@@ -169,14 +170,16 @@ class Entry {
     this.wrappedKey = ownKey ? encrypt(outerKey, this.key) : null;
   }
 
-  seal({ name, username, password, passwordDate = null, notes, fields = {}, history = [] }) {
+  seal({ name, username, password, passwordDate = null, notes, fields = {}, history = [], privateKey, publicKey, fingerprint }) {
     const text = (value) => (value == null ? null : encrypt(this.key, value));
+    const content = privateKey == null
+      ? { type: 1, login: { username: text(username), password: text(password), passwordRevisionDate: passwordDate, uris: [], totp: null } }
+      : { type: 5, sshKey: { privateKey: text(privateKey), publicKey: text(publicKey), keyFingerprint: text(fingerprint) } };
     return {
-      type: 1,
+      ...content,
       key: this.wrappedKey,
       name: text(name),
       notes: text(notes),
-      login: { username: text(username), password: text(password), passwordRevisionDate: passwordDate, uris: [], totp: null },
       fields: Object.entries(fields).map(([name, value]) => ({ type: 1, name: text(name), value: text(value) })),
       passwordHistory: history.map(({ password, date }) => ({ password: text(password), lastUsedDate: date })),
     };
@@ -185,14 +188,15 @@ class Entry {
   path = () => `api/ciphers/${this.id}`;
 
   async read() {
-    const { key, name, notes, login, fields, passwordHistory } = await this.account.get(this.path());
+    const { key, name, notes, login, sshKey, fields, passwordHistory } = await this.account.get(this.path());
     if (key) this.key = unwrap(this.outerKey, key);
     const text = (value) => (value == null ? null : decrypt(this.key, value));
     return {
       name: text(name),
-      username: text(login.username),
-      password: text(login.password),
-      passwordDate: login.passwordRevisionDate,
+      username: text(login?.username),
+      password: text(login?.password),
+      passwordDate: login?.passwordRevisionDate,
+      ...(sshKey && { privateKey: text(sshKey.privateKey), publicKey: text(sshKey.publicKey), fingerprint: text(sshKey.keyFingerprint) }),
       notes: text(notes),
       fields: Object.fromEntries((fields ?? []).map((field) => [text(field.name), text(field.value)])),
       history: (passwordHistory ?? []).map(({ password, lastUsedDate }) => ({ password: text(password), date: lastUsedDate })),
@@ -242,14 +246,16 @@ class Org {
     return (await this.owner.post(`api/organizations/${this.id}/service-accounts`, { name: this.seal(name), projectGrantedPolicyRequests, mayChangeVault })).id;
   }
 
-  /** Connects a secret with a value of an entry, and copies it. `field` is "password" or the name of a custom field. */
+  /** Connects a secret with a value of an entry, and copies it. `field` is "password", another such value or the name of a custom field. */
   async connect(secretId, entry, field = "password") {
-    const custom = !["password", "username", "notes"].includes(field);
+    const custom = !["password", "username", "notes", "privateKey"].includes(field);
     const content = await entry.read();
     const { revisionDate } = await this.owner.get(`api/ciphers/${entry.id}`);
+    // Without its position, the server takes a custom field for gone
+    const fieldPosition = custom ? Object.keys(content.fields).indexOf(field) : null;
     await this.owner.put(`api/secrets/${secretId}`, {
       value: this.seal(custom ? content.fields[field] : content[field]),
-      link: { cipherId: entry.id, field: custom ? "custom" : field, fieldName: custom ? this.seal(field) : null, cipherRevisionDate: revisionDate },
+      link: { cipherId: entry.id, field: custom ? "custom" : field, fieldName: custom ? this.seal(field) : null, fieldPosition, cipherRevisionDate: revisionDate },
     });
   }
 
@@ -283,6 +289,12 @@ class Org {
       name: this.open(secret.key), value: this.open(secret.value), note: this.open(secret.note),
       project: secret.projects.length ? this.open(secret.projects[0].name) : null,
     };
+  }
+
+  /** When the certificate in the value runs out, `null` without one. */
+  async expiry(id) {
+    const { expiryDate } = await this.owner.get(`api/secrets/${id}`);
+    return expiryDate && this.open(expiryDate);
   }
 
   /** The old values, newest first. */

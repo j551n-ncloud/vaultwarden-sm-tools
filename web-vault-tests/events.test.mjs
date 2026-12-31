@@ -54,7 +54,8 @@ vaultTest("who did what, also to what is deleted by now", {}, async (page) => {
   assert.deepEqual((await actors(page)).slice(0, 3), ["user", "user", "wrench"]);
   for (const row of await rows(main(page))) assert.equal(row[4], "127.0.0.1");
 
-  await alice.post(`api/secrets/${who.id}/trash/empty`, [gone]);
+  const { secrets: trashed } = await alice.get(`api/secrets/${who.id}/trash`);
+  await alice.post(`api/secrets/${who.id}/trash/empty`, trashed.map(({ id, revisionDate }) => ({ id, revisionDate })));
   await alice.post("api/projects/delete", [project]);
   await alice.post("api/service-accounts/delete", [machine]);
   await open(page, who, "events");
@@ -163,4 +164,9 @@ vaultTest("a machine account changes a connected vault entry", {}, async (page) 
   await page.evaluate((hash) => (location.hash = hash), `#/organizations/${changes.id}/reporting/events`);
   const edited = main(page).locator("tbody tr").filter({ hasText: `Edited item ${entry.id.slice(0, 8)}` }).first();
   await edited.getByText(`Machine account ${machine.slice(0, 8)}`).waitFor();
+
+  // And in the history of the entry
+  await page.evaluate((hash) => (location.hash = hash), `#/organizations/${changes.id}/vault?viewEvents=${entry.id}`);
+  const history = page.getByRole("dialog");
+  await history.locator("tbody tr").filter({ hasText: "Edited item" }).getByText(`Machine account ${machine.slice(0, 8)}`).waitFor();
 });

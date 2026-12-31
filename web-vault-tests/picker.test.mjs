@@ -6,6 +6,9 @@ import { PASSWORD, vwsm } from "./helpers.mjs";
 import { button, dialog, eventually, field, main, menu, openEntry, row, rows, save, tick, toast } from "./page.mjs";
 
 const PICKER = "Choose from vault";
+const COPY_HINT =
+  "This entry belongs to another organization, so the value is only copied and doesn't stay in sync. " +
+  "Secrets can only be connected to entries of their own organization or of your own vault.";
 
 async function newSecret(page, name) {
   await button(main(page), "New secret").first().click();
@@ -59,6 +62,22 @@ worldTest("each value of an entry can be chosen", async ({ page, openVault, nora
   await tick(picker, "Password");
   await save(opened);
   assert.equal((await org.secret(await org.secretId("PERSONAL"))).value, "personal");
+  await nothingAsked(page);
+});
+
+worldTest("a value of an entry of another organization is only copied", async ({ page, openVault, nora, org }) => {
+  const family = await nora.createOrg("Family");
+  await nora.createEntry("NAS", { org: family, password: "theirs" });
+  await openVault();
+  const opened = await newSecret(page, "COPIED");
+  const picker = await pick(page, opened, "NAS");
+  await picker.getByText(COPY_HINT, { exact: true }).waitFor();
+  await tick(picker, "Password");
+  assert.equal(await opened.getByText(/^Connected with/).count(), 0);
+  await save(opened);
+  const id = await org.secretId("COPIED");
+  assert.equal((await org.secret(id)).value, "theirs");
+  assert.equal(await org.link(id), null);
   await nothingAsked(page);
 });
 

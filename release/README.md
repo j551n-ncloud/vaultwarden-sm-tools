@@ -1,0 +1,228 @@
+# Test, build, install and update
+
+This guide tells you how to use this fork on a server.
+You build one Docker image that contains this Vaultwarden and the web vault with the Secrets Manager.
+
+WARNING: This is a hobby project. No independent expert has examined the security of the code.
+An error in the code can give an attacker access to your passwords.
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Official image | The image `vaultwarden/server` from Docker Hub |
+| Our image | The image that `build.sh` makes |
+| Data folder | The folder that the container uses as `/data`. It contains the database and the keys of the server |
+| Migration | A change to the structure of the database. Vaultwarden does it when it starts |
+| Event log | The list that shows who read or changed a secret |
+| Tag | The name of a version in Git, for example `1.38.0` |
+
+## Files
+
+| File | Task |
+|---|---|
+| `check.sh` | Runs all tests |
+| `build.sh` | Builds our image |
+| `there-and-back.mjs` | Tests the change from the official image to our image, and back |
+| `databases.mjs` | Tests our image with MySQL, MariaDB and PostgreSQL |
+| `compose.example.yml` | Shows the settings for Docker Compose |
+| `update.sh` | Moves our commits to a new official version |
+
+## Prepare your computer
+
+1. Install Docker, Rust, Ansible and Node.js. The file `.nvmrc` of the web vault contains the version of Node.js.
+2. Put the repositories `vaultwarden-sm` and `vaultwarden-web` into the same folder.
+3. Open the folder `vaultwarden-web`.
+4. Run `npm ci`.
+5. Install the browser for the tests. The file `tools/web-vault-tests/README.md` tells you how.
+
+If the web vault is in a different folder, set `WEB_VAULT_REPO` to this folder.
+
+## Test
+
+1. Open the folder `vaultwarden-sm`.
+2. Run `tools/release/check.sh`.
+
+The script writes one line for each test. The last line must be `All checks passed`.
+If a test fails, the line shows the file with the details.
+
+To run only some of the tests, add their names: `server`, `vwsm`, `ansible`, `web` or `browser`.
+
+## Build our image
+
+1. Commit your changes in the two repositories. The script stops if there are changes without a commit.
+2. Run `tools/release/build.sh`.
+
+The last line is the name of the image, for example `vaultwarden-sm:1.38.0-1a2b3c4d-5e6f7a8b`.
+The name contains the official version and the commits of the two repositories.
+
+The image is for servers with an Intel or AMD processor.
+For an ARM server, set `PLATFORM=linux/arm64` before you run the script.
+
+### Test our image
+
+1. Build `vwsm`: run `cargo build` in the folder `tools/vwsm`.
+2. Set the image names and the path of `vwsm`:
+
+   ```sh
+   export IMAGE=vaultwarden-sm:1.38.0-1a2b3c4d-5e6f7a8b
+   export OFFICIAL=vaultwarden/server:1.38.0
+   export VWSM=$PWD/tools/vwsm/target/debug/vwsm
+   ```
+
+3. Run `node --test tools/release/there-and-back.mjs`.
+4. If you use MySQL, MariaDB or PostgreSQL, get the database images:
+
+   ```sh
+   docker pull mysql:8.4
+   docker pull mariadb:11.8
+   docker pull postgres:17
+   ```
+
+5. Run `node --test tools/release/databases.mjs`. This test uses the ports 8361 to 8363 of your computer.
+
+These tests make their own data. They do not use the data of your server.
+
+## Install our image
+
+CAUTION: The first start of our image changes the database. Make a backup before you start it.
+
+1. Copy the image to your server:
+
+   ```sh
+   docker save vaultwarden-sm:1.38.0-1a2b3c4d-5e6f7a8b | gzip | ssh <server> docker load
+   ```
+
+2. Stop Vaultwarden on the server: `docker compose stop`.
+3. Copy the data folder. The name of the copy contains the date and the time:
+
+   ```sh
+   cp -a data "data-$(date +%F-%H%M)"
+   ```
+
+4. Write down the name of the copy and the name of the image that you used until now.
+5. Change `image` in the Compose file to the name of our image.
+6. Add `ORG_EVENTS_ENABLED: "true"` to `environment`. The file `compose.example.yml` shows an example.
+7. Start Vaultwarden: `docker compose up -d`.
+8. Read the log: `docker compose logs`. It must not contain `ERROR` or `panicked`.
+9. Log in to the web vault and open one of your entries.
+10. Create a secret and open it. Make sure that the event log shows this.
+11. Keep the copy of the data folder until you are sure that you do not go back.
+
+If the data folder contains the file `config.json`, a person saved settings on the admin page.
+These settings replace the settings in the Compose file. Change them on the admin page.
+
+The Secrets Manager operates only with SQLite. With MySQL or PostgreSQL, it is off.
+The test `databases.mjs` checks the password vault of our image with MySQL 8.4, MariaDB 11.8 and PostgreSQL 17.
+It also checks the change from the official image to our image, and back.
+No test used a browser or a large quantity of data with these databases.
+
+CAUTION: With MySQL or PostgreSQL, two servers that start at the same time after an update can stop with an error.
+Start one server first. The official image has the same limit.
+
+WARNING: An access token of a machine account contains the key of the organization.
+Create a separate organization for machines and AI agents.
+Do not keep passwords of persons in this organization.
+
+WARNING: The tokens of a machine account still work after an Owner or Admin leaves or loses the role.
+A token belongs to the machine account, not to the person. The key of the organization does not change.
+When an Owner or Admin leaves or loses the role, do these steps:
+
+1. Revoke all access tokens of all machine accounts.
+2. Create new access tokens.
+3. Examine which machine accounts have the switch "May also change the connected vault entry".
+4. Change the values of the secrets and the connected passwords that the person knew.
+
+A database that an older test build of this fork made does not operate with this version. Start with a new database.
+
+## Event log
+
+The server records events only if `ORG_EVENTS_ENABLED` is `true`.
+It cannot show events from the time before this setting.
+
+| Question | Where to look |
+|---|---|
+| Who read or changed a secret? | **Secrets Manager** > **Event logs** in the web vault, or `vwsm admin events <org>` |
+| Who changed an entry of the vault? | **Admin Console** > **Reporting** > **Event logs** in the web vault |
+
+If a machine account changes the password of a connected entry, the server records two events.
+The event log of the Admin Console shows the change of the entry.
+The event log of the Secrets Manager shows the change of the secret.
+
+Each time a machine account reads a secret, the server records one event.
+If the server cannot record this event, it does not send the value. The request fails with the status 503.
+Set `EVENTS_DAYS_RETAIN` to the number of days that the server keeps the events.
+Without this setting, the server keeps all events.
+
+## Go back to the official image
+
+You can go back at any time. There are two ways.
+
+| | Way A: change only the image | Way B: restore the backup |
+|---|---|---|
+| Passwords and entries | You keep all changes | You lose all changes since the backup |
+| Secrets, projects and machine accounts | They stay in the database, but you cannot open them | You lose them |
+| Programs that use `vwsm` | They get no secrets | They get no secrets |
+| If you use our image again later | The secrets are there again | You start again without secrets |
+
+Use way A if the vault operates correctly. Use way B if the database is damaged.
+
+CAUTION: Do not start a version that is older than the last version that used the database.
+An old version does not know the new structure of the database.
+
+### Way A: change only the image
+
+1. Give your programs the values that they need in a different way. They cannot use `vwsm` after the next steps.
+2. Stop Vaultwarden: `docker compose stop`.
+3. Copy the data folder: `cp -a data "data-$(date +%F-%H%M)"`.
+4. Change `image` in the Compose file to the official image. Use the same version or a newer version.
+5. Start Vaultwarden: `docker compose up -d`.
+6. Log in to the web vault and open one of your entries.
+
+The official image ignores the tables of the Secrets Manager. You can remove them:
+
+CAUTION: These steps delete all secrets permanently.
+
+1. Stop Vaultwarden: `docker compose stop`.
+2. Copy the data folder: `cp -a data "data-$(date +%F-%H%M)"`.
+3. Copy the file `migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql` to the server.
+4. Run this command on the server. If one part fails, the database does not change.
+
+   ```sh
+   (echo "BEGIN;"; cat down.sql; echo "DELETE FROM __diesel_schema_migrations WHERE version = '20261231120000'; COMMIT;") |
+     sqlite3 -bail data/db.sqlite3
+   ```
+
+5. Start Vaultwarden: `docker compose up -d`.
+
+### Way B: restore the backup
+
+CAUTION: You lose all passwords that a person saved after the backup. Export your vault before you do these steps.
+
+1. Stop Vaultwarden: `docker compose stop`.
+2. Move the data folder: `mv data "data-$(date +%F-%H%M)"`.
+3. Copy the backup from before the installation: `cp -a data-<date> data`.
+4. Change `image` in the Compose file to the image that you used at the time of the backup.
+5. Start Vaultwarden: `docker compose up -d`.
+6. Log in to the web vault and open one of your entries.
+
+## Update to a new official version
+
+Do this each time Vaultwarden publishes a new version. A new version can contain a correction of a security problem.
+Until you do this, your server uses the old code.
+
+1. Subscribe to the releases of Vaultwarden on GitHub. You then get a message for each new version.
+2. Commit your changes in the two repositories.
+3. Run `tools/release/update.sh 1.39.0`. Use the number of the new version.
+4. If the script finds a conflict, solve it, run `git rebase --continue` and start the script again.
+5. Run `tools/release/check.sh`.
+6. Build our image and test it.
+7. Install our image. Make a new backup before you start it.
+
+To cancel the update, do these steps in each of the two repositories:
+
+1. If a rebase is in progress, run `git rebase --abort`.
+2. If the tag `before-1.39.0` exists, run `git reset --hard before-1.39.0`.
+
+CAUTION: `git reset --hard` removes changes that are not committed.
+The script stops at the first conflict. Thus the second repository can be without the tag. Then it is not changed.

@@ -4,31 +4,51 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
+use icu_properties::{
+    CodePointMapData, CodePointSetData,
+    props::{GeneralCategory, VariationSelector},
+};
 
 use crate::api::{Secret, SecretList};
 
 /// Without control characters, and without the invisible ones which start a new line, change the direction or carry
-/// hidden text. They could fake or hide output for the person or AI agent who reads it.
+/// hidden text. They could fake or hide output for the person or AI agent who reads it, or make two names look the same.
+/// The web vault marks the same ones.
 pub fn printable(name: &str) -> String {
+    let category = CodePointMapData::<GeneralCategory>::new();
+    let variation_selectors = CodePointSetData::new::<VariationSelector>();
     let is_hidden = |c: char| {
-        c.is_control()
+        matches!(
+            category.get(c),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::LineSeparator
+                | GeneralCategory::ParagraphSeparator
+        ) || variation_selectors.contains(c)
+            // They look empty although they are letters or marks. The last range also has unassigned tag characters
             || matches!(c,
-                '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
+                '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}'
+                    | '\u{e0000}'..='\u{e007f}')
     };
     name.chars().filter(|c| !is_hidden(*c)).collect()
 }
 
 /// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere. Such a
 /// list is never complete, which is why `--env` is the safer way.
-const DENIED: [&str; 19] = [
+const DENIED: [&str; 43] = [
     "BASH_ENV",
     "ENV",
     "SHELLOPTS",
     "BASHOPTS",
+    "PS0",
+    "PS1",
+    "PS2",
     "PS4",
+    "PROMPT_COMMAND",
     "IFS",
     "PATH",
     "HOME",
+    "SHELL",
     "ZDOTDIR",
     "NODE_OPTIONS",
     "NODE_PATH",
@@ -37,12 +57,31 @@ const DENIED: [&str; 19] = [
     "JDK_JAVA_OPTIONS",
     "CURL_CA_BUNDLE",
     "REQUESTS_CA_BUNDLE",
+    "OPENSSL_CONF",
+    "OPENSSL_MODULES",
     "EDITOR",
     "VISUAL",
+    "SUDO_EDITOR",
     "PAGER",
+    "MANPAGER",
+    "SYSTEMD_PAGER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "BROWSER",
+    "SUDO_ASKPASS",
+    "RSYNC_RSH",
+    "CVS_RSH",
+    "MAKEFLAGS",
+    "MAKEFILES",
+    "MFLAGS",
+    "GNUMAKEFLAGS",
+    "GOFLAGS",
+    "TAR_OPTIONS",
+    "GCONV_PATH",
+    "GLIBC_TUNABLES",
 ];
-const DENIED_PREFIXES: [&str; 10] =
-    ["LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "GEM_", "GIT_", "SSH_", "SSL_CERT_", "VWSM_"];
+const DENIED_PREFIXES: [&str; 11] =
+    ["LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "GEM_", "GIT_", "SSH_", "SSL_CERT_", "VWSM_", "NPM_CONFIG_"];
 const DENIED_SUFFIX: &str = "_PROXY";
 
 pub fn check_variable_name(name: &str) -> Result<()> {
@@ -68,7 +107,7 @@ pub fn check_variable_name(name: &str) -> Result<()> {
 /// A secret which can't be decrypted never stands in the way of a name that was found, or everybody with write access
 /// could stop the others. It is an error if a name wasn't found, since it may be that one, and if all were asked for.
 pub fn select<'a>(list: &'a SecretList, names: Option<&[String]>) -> Result<Vec<&'a Secret>> {
-    let unreadable = list.unreadable.join(", ");
+    let unreadable = list.unreadable.iter().map(|secret| secret.id.as_str()).collect::<Vec<_>>().join(", ");
     let Some(names) = names else {
         if !unreadable.is_empty() {
             bail!("These secrets can't be decrypted: {unreadable}. Name the ones you need with --env")
@@ -106,6 +145,7 @@ pub fn select<'a>(list: &'a SecretList, names: Option<&[String]>) -> Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::Unreadable;
 
     #[test]
     fn names_that_can_run_code_are_refused() {
@@ -113,7 +153,10 @@ mod tests {
              ZDOTDIR NODE_OPTIONS NODE_PATH PYTHONPATH PYTHONSTARTUP PERL5OPT PERL5LIB RUBYOPT RUBYLIB GEM_HOME \
              JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS GIT_SSH_COMMAND GIT_CONFIG_COUNT SSH_ASKPASS \
              HTTPS_PROXY https_proxy All_Proxy SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE EDITOR \
-             VISUAL PAGER VWSM_SERVER VWSM_ACCESS_TOKEN path ld_preload";
+             VISUAL PAGER VWSM_SERVER VWSM_ACCESS_TOKEN path ld_preload PS0 PS1 PS2 PROMPT_COMMAND SHELL OPENSSL_CONF \
+             OPENSSL_MODULES SUDO_EDITOR MANPAGER SYSTEMD_PAGER LESSOPEN LESSCLOSE BROWSER SUDO_ASKPASS RSYNC_RSH CVS_RSH \
+             MAKEFLAGS MAKEFILES MFLAGS GNUMAKEFLAGS GOFLAGS TAR_OPTIONS GCONV_PATH GLIBC_TUNABLES NPM_CONFIG_PREFIX \
+             npm_config_script_shell prompt_command";
         for name in denied.split_whitespace() {
             assert!(check_variable_name(name).is_err(), "{name}");
         }
@@ -130,7 +173,11 @@ mod tests {
         assert_eq!(printable("a\x1b[2J\x1b]0;x\x07b"), "a[2J]0;xb");
         assert_eq!(printable("one\r\nid  two\t"), "oneid  two");
         assert_eq!(printable("\u{202e}rtl\u{2066}\u{2028}\u{85}\u{9b}31m\u{7f}\u{e0041}"), "rtl31m");
-        assert_eq!(printable("Zugang für Übung ✓ 日本"), "Zugang für Übung ✓ 日本");
+        // A zero width space, a soft hyphen, a word joiner, the Arabic letter mark, variation selectors and fillers
+        let invisible = "\u{200b}\u{200c}\u{200d}\u{ad}\u{2060}\u{61c}\u{feff}\u{180e}\u{180b}\u{fe00}\u{fe0f}\
+             \u{e0100}\u{34f}\u{115f}\u{1160}\u{17b4}\u{17b5}\u{3164}\u{ffa0}\u{fff9}\u{1d173}\u{e0000}";
+        assert_eq!(printable(&format!("a{invisible}b")), "ab");
+        assert_eq!(printable("Zugang für Übung ✓ 日本 ❤\u{fe0f} e\u{301}"), "Zugang für Übung ✓ 日本 ❤ e\u{301}");
     }
 
     fn list(names: &[&str], unreadable: &[&str]) -> SecretList {
@@ -142,10 +189,18 @@ mod tests {
             note: None,
             project: None,
             revision: None,
+            expiry: None,
+            bad_expiry: false,
         };
         SecretList {
             secrets: names.iter().enumerate().map(secret).collect(),
-            unreadable: unreadable.iter().map(|id| (*id).to_owned()).collect(),
+            unreadable: unreadable
+                .iter()
+                .map(|id| Unreadable {
+                    id: (*id).to_owned(),
+                    revision: None,
+                })
+                .collect(),
         }
     }
 

@@ -9,7 +9,8 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { PASSWORD, SERVER, setting } from "./helpers.mjs";
 
 const { chromium } = createRequire(import.meta.url)(setting("PLAYWRIGHT_CORE"));
-const browser = await chromium.launch({ executablePath: setting("CHROMIUM") });
+// Without a path it is the one which playwright-core has installed
+const browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
 after(() => browser.close());
 
 const withoutIds = (url) => new URL(url).pathname.replace(/[\da-f]{8}-[\da-f-]{27}/g, "<id>");
