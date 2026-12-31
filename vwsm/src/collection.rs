@@ -42,17 +42,33 @@ pub struct NewSecret {
     pub link: Value,
 }
 
+/// The id of the one with this exact name, or `None` if there is none.
+pub fn named(what: &str, name: &str, all: &[(String, Option<String>)]) -> Result<Option<String>> {
+    let mut named = all.iter().filter(|(_, other)| other.as_deref() == Some(name));
+    match (named.next(), named.next()) {
+        (Some((id, _)), None) => Ok(Some(id.clone())),
+        (Some(_), Some(_)) => bail!("More than one {what} has the name {name}, use the id"),
+        (None, _) => Ok(None),
+    }
+}
+
 /// The id of what was given as its id or exact name.
 pub fn find(what: &str, given: &str, all: &[(String, Option<String>)]) -> Result<String> {
     if let Some((id, _)) = all.iter().find(|(id, _)| id == given) {
         return Ok(id.clone());
     }
-    let mut named = all.iter().filter(|(_, name)| name.as_deref() == Some(given));
-    match (named.next(), named.next()) {
-        (Some((id, _)), None) => Ok(id.clone()),
-        (Some(_), Some(_)) => bail!("More than one {what} has the name {given}, use the id"),
-        (None, _) => Err(anyhow!("There is no {what} {given} which you can see in this organization")),
-    }
+    named(what, given, all)?.ok_or_else(|| anyhow!("There is no {what} {given} which you can see in this organization"))
+}
+
+/// The collections inside the one with this name: the id and the rest of the name after the `/`, ordered by name. One
+/// whose name can't be decrypted is inside nothing.
+pub fn inside<'a>(name: &str, all: &'a [(String, Option<String>)]) -> Vec<(&'a str, &'a str)> {
+    let mut inside: Vec<_> = all
+        .iter()
+        .filter_map(|(id, other)| Some((id.as_str(), other.as_deref()?.strip_prefix(name)?.strip_prefix('/')?)))
+        .collect();
+    inside.sort_by_key(|&(id, rest)| (rest, id));
+    inside
 }
 
 /// What is connected already, and which names are taken.
@@ -80,8 +96,14 @@ impl Existing {
     }
 }
 
-/// The values of the entries in the collection, without those in the trash. `secrets` are all of the organization.
-pub fn plan(ciphers: &[Value], secrets: &[Value], org: &Org, collection: &str, fields: &[Field]) -> Vec<Item> {
+/// The values of the entries in each of the collections, without those in the trash. `secrets` are all of the
+/// organization. One collection after the other, so that a value is connected once and a name is given once in all.
+pub fn plan(ciphers: &[Value], secrets: &[Value], org: &Org, collections: &[&str], fields: &[Field]) -> Vec<Vec<Item>> {
+    let mut existing = Existing::new(secrets, &org.key);
+    collections.iter().map(|collection| plan_one(ciphers, &mut existing, org, collection, fields)).collect()
+}
+
+fn plan_one(ciphers: &[Value], existing: &mut Existing, org: &Org, collection: &str, fields: &[Field]) -> Vec<Item> {
     let mut entries: Vec<_> = ciphers
         .iter()
         .filter(|cipher| {
@@ -98,7 +120,6 @@ pub fn plan(ciphers: &[Value], secrets: &[Value], org: &Org, collection: &str, f
     // The server has no fixed order, and the numbers at the end of names depend on it
     entries.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
 
-    let mut existing = Existing::new(secrets, &org.key);
     let mut items = Vec::new();
     for (name, id, key, cipher) in entries {
         let entry = match (&name, key) {
@@ -119,7 +140,7 @@ pub fn plan(ciphers: &[Value], secrets: &[Value], org: &Org, collection: &str, f
                     revision,
                     cipher,
                 };
-                entry.plan(org, fields, &mut existing, &mut items);
+                entry.plan(org, fields, existing, &mut items);
             }
             Err(reason) => {
                 let source = name.unwrap_or_else(|| format!("the entry {id}"));
@@ -227,6 +248,8 @@ impl Entry<'_> {
             None if field == "privateKey" => "private_key",
             None => field,
         };
+        // Also for the collections which come after this one
+        existing.connected.insert(connection);
         Ok(NewSecret {
             name: names::suggest(self.name, part, &mut existing.names),
             value,
@@ -248,6 +271,11 @@ mod tests {
 
     const DEFAULT: [Field; 3] = [Field::Password, Field::PrivateKey, Field::Custom];
     const ALL: [Field; 5] = [Field::Password, Field::Username, Field::Notes, Field::PrivateKey, Field::Custom];
+
+    /// The plan of one collection.
+    fn plan(ciphers: &[Value], secrets: &[Value], org: &Org, collection: &str, fields: &[Field]) -> Vec<Item> {
+        super::plan(ciphers, secrets, org, &[collection], fields).remove(0)
+    }
 
     fn org() -> Org {
         Org {
@@ -442,6 +470,35 @@ mod tests {
                 "nas, username: NAS_USERNAME_2 = user",
             ]
         );
+    }
+
+    #[test]
+    fn a_value_is_planned_once_and_a_name_given_once_across_collections() {
+        let org = org();
+        let login = |id: &str, collections: Value| {
+            let login = json!({ "password": seal(&org, "pw") });
+            cipher(&org, id, 1, "nas", json!({ "login": login, "collectionIds": collections }))
+        };
+        let ciphers = [login("1", json!(["a", "b"])), login("2", json!(["b"]))];
+        let plans = super::plan(&ciphers, &[], &org, &["a", "b"], &DEFAULT);
+        assert_eq!(lines(&plans[0]), ["nas, password: NAS_PASSWORD = pw"]);
+        assert_eq!(lines(&plans[1]), ["nas, password: already connected", "nas, password: NAS_PASSWORD_2 = pw"]);
+    }
+
+    #[test]
+    fn inside_a_collection_are_those_whose_name_starts_with_its_name_and_a_slash() {
+        let named = |id: &str, name: Option<&str>| (id.to_owned(), name.map(str::to_owned));
+        let all = [
+            named("1", Some("Tree")),
+            named("2", Some("Tree/b")),
+            named("3", Some("Treehouse")),
+            named("4", None),
+            named("5", Some("Tree/a/deep")),
+            named("6", Some("Tree/a")),
+            named("7", Some("tree/a")),
+            named("8", Some("Other/Tree/a")),
+        ];
+        assert_eq!(inside("Tree", &all), [("6", "a"), ("5", "a/deep"), ("2", "b")]);
     }
 
     #[test]

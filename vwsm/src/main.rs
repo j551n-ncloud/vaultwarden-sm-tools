@@ -2,6 +2,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::{
+    collections::HashMap,
     io::{IsTerminal, Write},
     process::ExitCode,
 };
@@ -175,6 +176,9 @@ enum AdminCommand {
         collection: String,
         /// Id or exact name
         project: String,
+        /// Also take the collections inside the collection, each into a project of its own
+        #[arg(long)]
+        nested: bool,
         /// Which values of the entries
         #[arg(long, value_enum, value_delimiter = ',', default_value = "password,private-key,custom")]
         values: Vec<Field>,
@@ -517,12 +521,13 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             org,
             collection,
             project,
+            nested,
             values,
             dry_run,
             yes,
         } => {
             let source = (collection.as_str(), project.as_str());
-            connect_collection(&session, &org.to_string(), source, values, *dry_run, *yes)?;
+            connect_collection(&session, &org.to_string(), source, *nested, values, *dry_run, *yes)?;
         }
         AdminCommand::CreateMachine {
             org,
@@ -651,33 +656,85 @@ fn connect_collection(
     session: &UserSession,
     org: &str,
     source: (&str, &str),
+    nested: bool,
     values: &[Field],
     dry_run: bool,
     yes: bool,
 ) -> Result<()> {
     let org = session.org(org)?;
     let client = &session.client;
-    let collection = collection::find("collection", source.0, &session.list_collections(org)?)?;
+    let collections = session.list_collections(org)?;
+    let collection = collection::find("collection", source.0, &collections)?;
     let projects: Vec<_> = list_projects(client, org)?.into_iter().map(|(id, name, _)| (id, Some(name))).collect();
-    let project = collection::find("project", source.1, &projects)?;
-    let plan = collection::plan(&session.ciphers()?, &session.secrets(org)?, org, &collection, values);
+    // With --nested, a project which is given by its name doesn't have to exist yet. An id has to
+    let missing = nested
+        && Uuid::parse_str(source.1).is_err()
+        && !projects.iter().any(|(id, name)| id == source.1 || name.as_deref() == Some(source.1));
+    let project = if missing {
+        None
+    } else {
+        Some(collection::find("project", source.1, &projects)?)
+    };
+    let project_name = projects
+        .iter()
+        .find(|(id, _)| Some(id) == project.as_ref())
+        .and_then(|(_, name)| name.as_deref())
+        .unwrap_or(source.1);
+
+    // Each collection of the run with the name of its project, the given one first
+    let collection_name = collections.iter().find(|(id, _)| *id == collection).and_then(|(_, name)| name.as_deref());
+    let mut parts = vec![(collection_name.unwrap_or(&collection).to_owned(), project_name.to_owned())];
+    let mut ids = vec![collection.as_str()];
+    if let Some(name) = collection_name.filter(|_| nested) {
+        for (id, rest) in collection::inside(name, &collections) {
+            parts.push((format!("{name}/{rest}"), format!("{project_name}/{rest}")));
+            ids.push(id);
+        }
+    }
+    let plans = collection::plan(&session.ciphers()?, &session.secrets(org)?, org, &ids, values);
+    let has_secrets = |plan: &[collection::Item]| plan.iter().any(|item| item.outcome.is_ok());
+
+    // The projects which are needed, by name: the id, or why it can't be created. `None` is one which doesn't exist yet
+    let mut needed: HashMap<&str, Option<Result<String, String>>> = HashMap::new();
+    if plans.iter().any(|plan| has_secrets(plan)) {
+        needed.insert(project_name, project.clone().map(Ok));
+    }
+    for ((_, name), plan) in parts.iter().zip(&plans) {
+        if has_secrets(plan) && !needed.contains_key(name.as_str()) {
+            needed.insert(name, collection::named("project", name, &projects)?.map(Ok));
+        }
+    }
+    let to_create = needed.values().filter(|id| id.is_none()).count();
 
     let mut new = Vec::new();
     let mut left_out = 0;
-    for item in &plan {
-        match &item.outcome {
-            Ok(secret) => {
-                // The name of the secret first: whoever names an entry can't fake that part of the line
-                out(&format!("create     {}  from {}", secret.name, item.source));
-                new.push((secret, &item.source));
-            }
-            Err(reason) => {
-                out(&format!("leave out  {}: {reason}", item.source));
-                left_out += 1;
+    for ((collection, project), plan) in parts.iter().zip(&plans) {
+        if nested && !plan.is_empty() {
+            let mark = if matches!(needed.get(project.as_str()), Some(None)) {
+                " (new)"
+            } else {
+                ""
+            };
+            out(&format!("Collection {collection}, project {project}{mark}"));
+        }
+        for item in plan {
+            match &item.outcome {
+                Ok(secret) => {
+                    // The name of the secret first: whoever names an entry can't fake that part of the line
+                    out(&format!("create     {}  from {}", secret.name, item.source));
+                    new.push((secret, &item.source, project.as_str()));
+                }
+                Err(reason) => {
+                    out(&format!("leave out  {}: {reason}", item.source));
+                    left_out += 1;
+                }
             }
         }
     }
     if dry_run {
+        if nested {
+            out(&format!("Projects to create: {to_create}."));
+        }
         out(&format!("Secrets to create: {}. Values left out: {left_out}.", new.len()));
         return Ok(());
     }
@@ -686,13 +743,33 @@ fn connect_collection(
         confirm("create", "Nothing was created")?;
     }
 
+    // Created at the first call, and only tried once
+    let mut project_id = |name: &str| {
+        let id = needed.get_mut(name).expect("Each project with a secret is needed");
+        id.get_or_insert_with(|| session.create_project(org, name).map_err(|error| format!("{error:#}"))).clone()
+    };
     let mut refused = 0;
-    for (secret, source) in &new {
+    for (secret, source, project) in &new {
+        // The given project first, so that the web vault shows the others inside it
+        let _ = project_id(project_name);
+        let created = project_id(project)
+            .map_err(anyhow::Error::msg)
+            .and_then(|id| create_connected_secret(client, org, &id, &secret.name, &secret.value, &secret.link));
         // The others are still tried
-        if let Err(error) = create_connected_secret(client, org, &project, &secret.name, &secret.value, &secret.link) {
+        if let Err(error) = created {
             warn(&format!("Error: {} from {source} was not created: {error:#}", secret.name));
             refused += 1;
         }
+    }
+    // Without secrets of its own, no line above tells that it is missing
+    if let Some(Some(Err(error))) = needed.get(project_name)
+        && !has_secrets(&plans[0])
+    {
+        warn(&format!("Error: the project {project_name} was not created: {error}"));
+    }
+    if nested {
+        let failed = needed.values().filter(|id| matches!(id, Some(Err(_)))).count();
+        out(&format!("Projects created: {}.", to_create - failed));
     }
     out(&format!("Secrets created: {}. Values left out: {left_out}.", new.len() - refused));
     if refused > 0 {

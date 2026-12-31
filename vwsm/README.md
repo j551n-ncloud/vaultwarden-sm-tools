@@ -207,7 +207,8 @@ A secret can be connected to one of these values of a vault entry:
 ### Connect a whole collection
 
 `vwsm admin connect-collection` creates one connected secret for each value of the vault entries in one collection.
-You must be an Owner or Admin of the organization. The project must exist.
+You must be an Owner or Admin of the organization.
+The project must exist. With `--nested`, the project can be new.
 
 1. Set your email address: `export VWSM_EMAIL=you@example.com`.
 2. Show what the command would create: `vwsm admin connect-collection <org> <collection> <project> --dry-run`.
@@ -258,6 +259,44 @@ If the server refuses a secret, the command still creates the others.
 It shows each refused secret and then fails.
 
 A new value of a custom field reaches the machine only after an Owner or Admin opened the web vault.
+
+#### Include the collections inside a collection
+
+With `--nested`, the command also uses each collection inside `<collection>`.
+A collection is inside if its name starts with the name of `<collection>` and a `/`.
+One login is then sufficient for all these collections.
+Each collection gets its own project. The web vault shows these projects as a tree.
+
+The name of each project is the name of `<project>`, a `/` and the rest of the collection name.
+For example, you connect the collection `Apps` to the project `Homelab`.
+Then the collection `Apps/grafana` goes to the project `Homelab/grafana`.
+
+1. Show what the command would create: `vwsm admin connect-collection <org> Apps Homelab --nested --dry-run`.
+2. Read the list. The mark `(new)` shows a project that the command creates.
+
+WARNING: The machine accounts of an existing project can read all the new secrets in that project.
+Make sure that each entry of its collection is for these machines.
+
+3. Run `vwsm admin connect-collection <org> Apps Homelab --nested`.
+4. Type `yes`.
+
+The command finds a project by its exact name. It creates a missing project only in these cases:
+
+| Project | The command creates it if |
+|---|---|
+| The project of a collection inside `<collection>` | At least one secret goes into it. |
+| `<project>` | At least one secret goes into any project of the run. |
+
+If you give `<project>` as an ID, the project must exist.
+If two projects have a name that the command needs, the command creates nothing and fails.
+
+An entry can be in more than one of these collections.
+Its values go to the project of the first collection only. For the others, they count as connected.
+The first collection is `<collection>`. The others follow in the order of their names.
+A secret name is used only one time in the run.
+
+If the command cannot create a project, it does not create the secrets of that project.
+It continues with the other collections and then fails.
 
 ### Read a connected secret
 

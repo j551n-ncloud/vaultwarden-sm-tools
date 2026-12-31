@@ -1747,6 +1747,87 @@ fn a_collection_becomes_connected_secrets() {
     }
 }
 
+#[test]
+#[ignore = "needs a server"]
+fn a_collection_with_the_collections_inside_it_becomes_connected_secrets() {
+    let (email, admin) = sign_up("nora");
+    let org = &admin.orgs[0];
+    let collections = format!("/api/organizations/{}/collections", org.id);
+    let [tree, a, b, _empty, house] = ["Tree", "Tree/a", "Tree/b", "Tree/empty", "Treehouse"].map(|name| {
+        let body = json!({ "name": encrypt(name, &org.key).unwrap(), "users": [], "groups": [] });
+        admin.client.post(&collections, &body).unwrap()["id"].as_str().unwrap().to_owned()
+    });
+    let entry = |name: &str, collections: &[&String]| {
+        let entry = Entry::create(&admin, org, "password", false);
+        let mut body = entry.body("password");
+        body["name"] = entry.seal(name).into();
+        let body = json!({ "cipher": body, "collectionIds": collections });
+        admin.client.post("/api/ciphers/create", &body).unwrap();
+    };
+    entry("root", &[&tree]);
+    entry("shared", &[&a, &b]);
+    entry("first", &[&a]);
+    entry("second", &[&b]);
+    entry("house", &[&house]);
+    let top_a = admin.create_project(org, "Top/a").unwrap();
+
+    let connect = |project: &str, more: &[&str]| {
+        let args = [&["connect-collection", org.id.as_str(), "Tree", project], more].concat();
+        vwsm_admin(&email, &args)
+    };
+    let projects = || list_projects(&admin.client, org).unwrap();
+    let secrets = || list_secrets(&admin.client, org, None).unwrap().secrets;
+
+    let plan = "Collection Tree, project Top (new)\n\
+         create     ROOT_PASSWORD  from root, password\n\
+         Collection Tree/a, project Top/a\n\
+         create     FIRST_PASSWORD  from first, password\n\
+         create     SHARED_PASSWORD  from shared, password\n\
+         Collection Tree/b, project Top/b (new)\n\
+         create     SECOND_PASSWORD  from second, password\n\
+         leave out  shared, password: already connected\n";
+    let dry_run = stdout(&connect("Top", &["--nested", "--dry-run"]));
+    assert_eq!(dry_run, format!("{plan}Projects to create: 2.\nSecrets to create: 4. Values left out: 1.\n"));
+    assert_eq!((projects().len(), secrets().len()), (1, 0));
+
+    // Without --nested the project has to exist, and an id has to with it too
+    let unknown = Uuid::new_v4().to_string();
+    for (project, more) in [("Top", &["--yes"][..]), (unknown.as_str(), &["--nested", "--yes"])] {
+        let output = connect(project, more);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.starts_with(&format!("Error: There is no project {project} ")), "{error}");
+    }
+    assert_eq!((projects().len(), secrets().len()), (1, 0));
+
+    let created = stdout(&connect("Top", &["--nested", "--yes"]));
+    assert_eq!(created, format!("{plan}Projects created: 2.\nSecrets created: 4. Values left out: 1.\n"));
+    let listed = projects();
+    let mut names: Vec<_> = listed.iter().map(|(_, name, _)| name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["Top", "Top/a", "Top/b"]);
+    assert!(listed.iter().any(|(id, ..)| *id == top_a));
+    let listed_secrets = secrets();
+    assert_eq!(listed_secrets.len(), 4);
+    for (name, project) in [
+        ("ROOT_PASSWORD", "Top"),
+        ("FIRST_PASSWORD", "Top/a"),
+        ("SHARED_PASSWORD", "Top/a"),
+        ("SECOND_PASSWORD", "Top/b"),
+    ] {
+        let secret = listed_secrets.iter().find(|secret| secret.name == name).expect(name);
+        let id = listed.iter().find(|(_, other, _)| other == project).map(|(id, ..)| id);
+        assert_eq!(secret.project.as_ref(), id, "{name}");
+        let link = &admin.client.get(&format!("/api/secrets/{}", secret.id)).unwrap()["link"];
+        assert_eq!(link["state"], "synced", "{name}");
+    }
+
+    let again = stdout(&connect("Top", &["--nested", "--yes"]));
+    assert!(again.ends_with("Projects created: 0.\nSecrets created: 0. Values left out: 5.\n"), "{again}");
+    assert!(!again.contains("(new)"), "{again}");
+    assert_eq!((projects().len(), secrets().len()), (3, 4));
+}
+
 /// Not a real certificate: only the parts around its `notAfter`, which is all that vwsm reads.
 fn certificate(not_after: &str) -> String {
     let der = |tag: u8, content: &[u8]| [&[tag, u8::try_from(content.len()).unwrap()], content].concat();
