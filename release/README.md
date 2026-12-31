@@ -46,6 +46,7 @@ All files are in the folder `release`.
 |---|---|
 | `check.sh` | Runs all tests |
 | `build.sh` | Builds our image |
+| `image-repo.sh` | Makes a folder with the server, the built web vault and one `Dockerfile`, for a pipeline that builds the image |
 | `there-and-back.mjs` | Tests the change from the official image to our image, and back |
 | `databases.mjs` | Tests our image with MySQL, MariaDB and PostgreSQL |
 | `compose.example.yml` | Shows the settings for Docker Compose |
@@ -81,6 +82,23 @@ The name contains the official version and the commits of the server and the web
 
 The image is for servers with an Intel or AMD processor.
 For an ARM server, set `PLATFORM=linux/arm64` before you run the script.
+
+### Build the image in a pipeline
+
+Some pipelines build the file `Dockerfile` of a repository as it is, without options.
+The script `release/image-repo.sh` makes a folder for such a pipeline.
+The folder contains the server, the web vault as your computer builds it, and one `Dockerfile` for the two.
+The pipeline builds only the server. The build of the web vault needs more memory than a pipeline usually has.
+The image is the same as the image of `build.sh`.
+
+CAUTION: The script deletes all files in the folder before it writes the new files. It keeps only the folder `.git`.
+
+1. Commit your changes in `vaultwarden-sm` and `vaultwarden-web`.
+2. In the folder `vaultwarden-sm-tools`, run `release/image-repo.sh <folder>`. Use an empty folder, or the folder of an earlier run.
+3. Commit the contents of the folder to a repository of its own. The last line of the script tells you the two commits.
+4. Push this repository. The pipeline then builds the image.
+
+The script removes all other files with the name `Dockerfile` from the folder. Such a pipeline builds each of them.
 
 ### Test our image
 
