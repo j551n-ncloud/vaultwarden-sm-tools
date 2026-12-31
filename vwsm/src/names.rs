@@ -1,0 +1,181 @@
+//! Names come from whoever can write a secret, so they aren't trusted: not on the terminal, and not as environment
+//! variables.
+
+use std::collections::HashSet;
+
+use anyhow::{Result, bail};
+
+use crate::api::{Secret, SecretList};
+
+/// Without control characters, and without the invisible ones which start a new line, change the direction or carry
+/// hidden text. They could fake or hide output for the person or AI agent who reads it.
+pub fn printable(name: &str) -> String {
+    let is_hidden = |c: char| {
+        c.is_control()
+            || matches!(c,
+                '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e0000}'..='\u{e007f}')
+    };
+    name.chars().filter(|c| !is_hidden(*c)).collect()
+}
+
+/// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere. Such a
+/// list is never complete, which is why `--env` is the safer way.
+const DENIED: [&str; 19] = [
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "PS4",
+    "IFS",
+    "PATH",
+    "HOME",
+    "ZDOTDIR",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+];
+const DENIED_PREFIXES: [&str; 10] =
+    ["LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "GEM_", "GIT_", "SSH_", "SSL_CERT_", "VWSM_"];
+const DENIED_SUFFIX: &str = "_PROXY";
+
+pub fn check_variable_name(name: &str) -> Result<()> {
+    let is_valid = !name.is_empty()
+        && !name.starts_with(|c: char| c.is_ascii_digit())
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !is_valid {
+        bail!("{name:?} is not a valid name for an environment variable")
+    }
+    // In any case, since some tools look for the lower case ones too
+    let upper = name.to_ascii_uppercase();
+    if DENIED.contains(&upper.as_str())
+        || DENIED_PREFIXES.iter().any(|prefix| upper.starts_with(prefix))
+        || upper.ends_with(DENIED_SUFFIX)
+    {
+        bail!("{name:?} is not allowed: this environment variable can change what a command does")
+    }
+    Ok(())
+}
+
+/// The secrets for `vwsm run`: the ones with these names, or all of them for `None`.
+///
+/// A secret which can't be decrypted never stands in the way of a name that was found, or everybody with write access
+/// could stop the others. It is an error if a name wasn't found, since it may be that one, and if all were asked for.
+pub fn select<'a>(list: &'a SecretList, names: Option<&[String]>) -> Result<Vec<&'a Secret>> {
+    let unreadable = list.unreadable.join(", ");
+    let Some(names) = names else {
+        if !unreadable.is_empty() {
+            bail!("These secrets can't be decrypted: {unreadable}. Name the ones you need with --env")
+        }
+        let mut seen = HashSet::new();
+        for secret in &list.secrets {
+            if let Err(error) = check_variable_name(&secret.name) {
+                bail!("{}: {error}", secret.id)
+            }
+            if !seen.insert(&secret.name) {
+                bail!("The name {} exists more than once, use --project", secret.name)
+            }
+        }
+        return Ok(list.secrets.iter().collect());
+    };
+
+    let mut selected = Vec::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        check_variable_name(name)?;
+        if !seen.insert(name) {
+            continue;
+        }
+        let mut matches = list.secrets.iter().filter(|secret| secret.name == *name);
+        match (matches.next(), matches.next()) {
+            (Some(secret), None) => selected.push(secret),
+            (Some(_), Some(_)) => bail!("The name {name} exists more than once, use --project"),
+            (None, _) if unreadable.is_empty() => bail!("There is no secret {name} you can read"),
+            (None, _) => bail!("There is no secret {name}, or it is one that can't be decrypted: {unreadable}"),
+        }
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_that_can_run_code_are_refused() {
+        let denied = "LD_PRELOAD LD_LIBRARY_PATH DYLD_INSERT_LIBRARIES BASH_ENV ENV SHELLOPTS BASHOPTS PS4 IFS PATH HOME \
+             ZDOTDIR NODE_OPTIONS NODE_PATH PYTHONPATH PYTHONSTARTUP PERL5OPT PERL5LIB RUBYOPT RUBYLIB GEM_HOME \
+             JAVA_TOOL_OPTIONS _JAVA_OPTIONS JDK_JAVA_OPTIONS GIT_SSH_COMMAND GIT_CONFIG_COUNT SSH_ASKPASS \
+             HTTPS_PROXY https_proxy All_Proxy SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE REQUESTS_CA_BUNDLE EDITOR \
+             VISUAL PAGER VWSM_SERVER VWSM_ACCESS_TOKEN path ld_preload";
+        for name in denied.split_whitespace() {
+            assert!(check_variable_name(name).is_err(), "{name}");
+        }
+        for name in ["", "1PASSWORD", "WITH SPACE", "WITH-DASH", "A=B", "NEW\nLINE", "ÜMLAUT", "NUL\0"] {
+            assert!(check_variable_name(name).is_err(), "{name:?}");
+        }
+        for name in "DB_PASSWORD API_KEY GITHUB_TOKEN GITLAB_TOKEN _X HOMEPAGE_KEY ENVIRONMENT x".split_whitespace() {
+            check_variable_name(name).unwrap();
+        }
+    }
+
+    #[test]
+    fn printable_names_have_no_hidden_characters() {
+        assert_eq!(printable("a\x1b[2J\x1b]0;x\x07b"), "a[2J]0;xb");
+        assert_eq!(printable("one\r\nid  two\t"), "oneid  two");
+        assert_eq!(printable("\u{202e}rtl\u{2066}\u{2028}\u{85}\u{9b}31m\u{7f}\u{e0041}"), "rtl31m");
+        assert_eq!(printable("Zugang für Übung ✓ 日本"), "Zugang für Übung ✓ 日本");
+    }
+
+    fn list(names: &[&str], unreadable: &[&str]) -> SecretList {
+        let secret = |(id, name): (usize, &&str)| Secret {
+            id: id.to_string(),
+            name: (*name).to_owned(),
+            value: None,
+            outdated: false,
+            note: None,
+            project: None,
+            revision: None,
+        };
+        SecretList {
+            secrets: names.iter().enumerate().map(secret).collect(),
+            unreadable: unreadable.iter().map(|id| (*id).to_owned()).collect(),
+        }
+    }
+
+    fn selected(list: &SecretList, names: Option<&[&str]>) -> Result<Vec<String>> {
+        let names: Option<Vec<String>> = names.map(|names| names.iter().map(|n| (*n).to_owned()).collect());
+        Ok(select(list, names.as_deref())?.into_iter().map(|secret| secret.name.clone()).collect())
+    }
+
+    #[test]
+    fn only_the_named_secrets_are_selected() {
+        let secrets = list(&["A", "B", "TWICE", "TWICE", "BASH_ENV"], &[]);
+        assert_eq!(selected(&secrets, Some(&["B", "A", "B"])).unwrap(), ["B", "A"]);
+        for refused in ["MISSING", "TWICE", "BASH_ENV", "a"] {
+            assert!(selected(&secrets, Some(&["A", refused])).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn all_secrets_need_safe_and_unique_names() {
+        assert_eq!(selected(&list(&["A", "B"], &[]), None).unwrap(), ["A", "B"]);
+        for refused in ["BASH_ENV", "A", "not a name"] {
+            assert!(selected(&list(&["A", refused], &[]), None).is_err(), "{refused}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_secret_only_matters_if_it_may_be_the_wanted_one() {
+        let secrets = list(&["A"], &["broken"]);
+        assert_eq!(selected(&secrets, Some(&["A"])).unwrap(), ["A"]);
+        assert!(selected(&secrets, Some(&["B"])).unwrap_err().to_string().contains("broken"));
+        assert!(selected(&secrets, None).unwrap_err().to_string().contains("broken"));
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "vwsm"
+version = "0.1.0"
+description = "Proof of concept CLI for the Secrets Manager API of this Vaultwarden fork"
+edition = "2024"
+# It links the GPL-3.0 crates of Bitwarden's sdk-internal
+license = "GPL-3.0-only"
+publish = false
+
+# Its own workspace, so that Vaultwarden's Cargo.toml and Cargo.lock stay as upstream has them
+[workspace]
+
+[dependencies]
+# Only GPL-3.0 crates (`crates/`), nothing from `bitwarden_license/`
+bitwarden-crypto = { git = "https://github.com/bitwarden/sdk-internal.git", rev = "6cd704406e4438cd105411f735e7b3b0eb35f1fe" }
+bitwarden-encoding = { git = "https://github.com/bitwarden/sdk-internal.git", rev = "6cd704406e4438cd105411f735e7b3b0eb35f1fe" }
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+data-encoding = "2"
+clap = { version = "4", features = ["derive", "env"] }
+rpassword = "7"
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"
+
+[dev-dependencies]
+# For the codes of an authenticator app
+hmac = "0.13"
+sha1 = "0.11"

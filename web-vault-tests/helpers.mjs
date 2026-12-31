@@ -1,0 +1,400 @@
+// Accounts, what the server has stored, and the vwsm command.
+//
+// The encryption here is written with node:crypto on purpose and uses nothing of the web vault. Otherwise a mistake in
+// there would be on both sides, and nobody would see it.
+
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import {
+  createCipheriv, createDecipheriv, createHmac, generateKeyPairSync, hkdfSync, pbkdf2Sync, publicEncrypt, randomBytes, randomUUID,
+} from "node:crypto";
+import { createServer } from "node:http";
+import { request as httpsRequest } from "node:https";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+export function setting(name) {
+  const value = process.env[name];
+  if (!value) throw new Error(`Set ${name}, see README.md`);
+  return value;
+}
+
+export const SERVER = setting("SM_SERVER");
+export const PASSWORD = "correct horse battery staple";
+const ITERATIONS = 600_000;
+
+// Encryption
+
+const base64 = (bytes) => Buffer.from(bytes).toString("base64");
+const unwrap = (key, encrypted) => decrypt(key, encrypted, "buffer");
+
+export function encrypt(key, data) {
+  const iv = randomBytes(16);
+  const cipher = createCipheriv("aes-256-cbc", key.subarray(0, 32), iv);
+  const body = Buffer.concat([cipher.update(data), cipher.final()]);
+  const mac = createHmac("sha256", key.subarray(32)).update(iv).update(body).digest();
+  return `2.${[iv, body, mac].map(base64).join("|")}`;
+}
+
+export function decrypt(key, encrypted, encoding = "utf8") {
+  assert.match(encrypted, /^2\.[^|]+\|[^|]+\|[^|]+$/);
+  const [iv, body, mac] = encrypted.slice(2).split("|").map((part) => Buffer.from(part, "base64"));
+  assert.deepEqual(createHmac("sha256", key.subarray(32)).update(iv).update(body).digest(), mac, "Encrypted with another key");
+  const decipher = createDecipheriv("aes-256-cbc", key.subarray(0, 32), iv);
+  const data = Buffer.concat([decipher.update(body), decipher.final()]);
+  return encoding === "buffer" ? data : data.toString(encoding);
+}
+
+const wrap = (publicKey, key) => {
+  const der = typeof publicKey === "string" ? { key: Buffer.from(publicKey, "base64"), format: "der", type: "spki" } : { key: publicKey };
+  return `4.${base64(publicEncrypt({ ...der, oaepHash: "sha1" }, key))}`;
+};
+
+// Accounts
+
+export class RequestFailed extends Error {
+  constructor(status, text) {
+    super(`${status} ${text}`);
+    this.status = status;
+  }
+}
+
+export async function request(method, path, { bearer, json, form } = {}) {
+  const response = await fetch(`${SERVER}/${path}`, {
+    method,
+    headers: { "Bitwarden-Client-Version": "2026.10.0", ...(bearer && { Authorization: `Bearer ${bearer}` }), ...(json !== undefined && { "Content-Type": "application/json" }) },
+    body: form ? new URLSearchParams(form) : json === undefined ? undefined : JSON.stringify(json),
+  });
+  const text = await response.text();
+  if (!response.ok) throw new RequestFailed(response.status, `${method} ${path}: ${text}`);
+  // The one for the sign-up is a bare text
+  return /^[[{"]/.test(text) ? JSON.parse(text) : text;
+}
+
+class Account {
+  orgs = [];
+
+  constructor(name) {
+    this.name = name;
+    this.email = `${name.toLowerCase().replaceAll(/[^a-z]/g, "") || "user"}-${randomUUID().slice(0, 8)}@example.com`;
+    this.masterKey = pbkdf2Sync(PASSWORD, this.email, ITERATIONS, 32, "sha256");
+    this.passwordHash = base64(pbkdf2Sync(this.masterKey, PASSWORD, 1, 32, "sha256"));
+    this.userKey = randomBytes(64);
+  }
+
+  call = (method, path, json) => request(method, path, { bearer: this.bearer, json });
+  get = (path) => this.call("GET", path);
+  post = (path, json) => this.call("POST", path, json);
+  put = (path, json) => this.call("PUT", path, json);
+
+  async login() {
+    const answer = await request("POST", "identity/connect/token", {
+      form: {
+        grant_type: "password", scope: "api offline_access", client_id: "web", username: this.email, password: this.passwordHash,
+        device_identifier: randomUUID(), device_name: "Test", device_type: "14",
+      },
+    });
+    this.bearer = answer.access_token;
+  }
+
+  async createOrg(name) {
+    const key = randomBytes(64);
+    const { id } = await this.post("api/organizations", {
+      name, billingEmail: this.email, collectionName: encrypt(key, "Default"), key: wrap(this.publicKey, key), planType: 0,
+    });
+    const org = new Org(this, id, name, key);
+    this.orgs.push(org);
+    return org;
+  }
+
+  /**
+   * A login in the vault, as the apps create it: with a key of its own, unless `ownKey` is false like for old entries.
+   * `fields` has the values of hidden custom fields by their names. With `org` it is in the first collection of that one.
+   */
+  async createEntry(name, { org, ownKey = true, reprompt = false, ...content } = {}) {
+    const entry = new Entry(this, org?.key ?? this.userKey, ownKey);
+    const cipher = { ...entry.seal({ name, ...content }), organizationId: org?.id ?? null, reprompt: Number(reprompt) };
+    if (org) {
+      const { data } = await this.get(`api/organizations/${org.id}/collections`);
+      entry.id = (await this.post("api/ciphers/create", { cipher, collectionIds: [data[0].id] })).id;
+    } else {
+      entry.id = (await this.post("api/ciphers", cipher)).id;
+    }
+    return entry;
+  }
+
+  /** Only an Owner or Admin can, and `type` is 0 for an Owner, 1 for an Admin and 2 for a User. */
+  async invite(org, account, type, { confirm = true } = {}) {
+    const users = `api/organizations/${org.id}/users`;
+    await this.post(`${users}/invite`, { emails: [account.email], type });
+    const { data } = await this.get(users);
+    const member = data.find(({ email }) => email === account.email);
+    if (confirm) await this.post(`${users}/${member.id}/confirm`, { key: wrap(account.publicKey, org.key) });
+    return member.id;
+  }
+}
+
+export async function signUp(name, { orgs = [`${name}'s homelab`] } = {}) {
+  const account = new Account(name);
+  const expand = (label) => createHmac("sha256", account.masterKey).update(`${label}\x01`).digest();
+  const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  account.publicKey = publicKey;
+  const token = await request("POST", "identity/accounts/register/send-verification-email", {
+    json: { email: account.email, name, receiveMarketingEmails: false },
+  });
+  await request("POST", "identity/accounts/register/finish", {
+    json: {
+      email: account.email,
+      emailVerificationToken: token,
+      masterPasswordHash: account.passwordHash,
+      userSymmetricKey: encrypt(Buffer.concat([expand("enc"), expand("mac")]), account.userKey),
+      userAsymmetricKeys: {
+        publicKey: base64(publicKey.export({ type: "spki", format: "der" })),
+        encryptedPrivateKey: encrypt(account.userKey, privateKey.export({ type: "pkcs8", format: "der" })),
+      },
+      kdf: 0,
+      kdfIterations: ITERATIONS,
+    },
+  });
+  await account.login();
+  for (const org of orgs) await account.createOrg(org);
+  return account;
+}
+
+/** An entry of the vault. This is the same account on another device, for example the phone. */
+class Entry {
+  constructor(account, outerKey, ownKey) {
+    Object.assign(this, { account, outerKey });
+    this.key = ownKey ? randomBytes(64) : outerKey;
+    this.wrappedKey = ownKey ? encrypt(outerKey, this.key) : null;
+  }
+
+  seal({ name, username, password, passwordDate = null, notes, fields = {}, history = [] }) {
+    const text = (value) => (value == null ? null : encrypt(this.key, value));
+    return {
+      type: 1,
+      key: this.wrappedKey,
+      name: text(name),
+      notes: text(notes),
+      login: { username: text(username), password: text(password), passwordRevisionDate: passwordDate, uris: [], totp: null },
+      fields: Object.entries(fields).map(([name, value]) => ({ type: 1, name: text(name), value: text(value) })),
+      passwordHistory: history.map(({ password, date }) => ({ password: text(password), lastUsedDate: date })),
+    };
+  }
+
+  path = () => `api/ciphers/${this.id}`;
+
+  async read() {
+    const { key, name, notes, login, fields, passwordHistory } = await this.account.get(this.path());
+    if (key) this.key = unwrap(this.outerKey, key);
+    const text = (value) => (value == null ? null : decrypt(this.key, value));
+    return {
+      name: text(name),
+      username: text(login.username),
+      password: text(login.password),
+      passwordDate: login.passwordRevisionDate,
+      notes: text(notes),
+      fields: Object.fromEntries((fields ?? []).map((field) => [text(field.name), text(field.value)])),
+      history: (passwordHistory ?? []).map(({ password, lastUsedDate }) => ({ password: text(password), date: lastUsedDate })),
+    };
+  }
+
+  /** Like the apps, a new password gets a date and the old one goes into the history. */
+  async edit(changes) {
+    const before = await this.read();
+    const { organizationId, revisionDate, reprompt } = await this.account.get(this.path());
+    if (changes.password !== undefined) {
+      const date = new Date().toISOString();
+      before.passwordDate = date;
+      before.history = [{ password: before.password, date }, ...before.history].slice(0, 5);
+    }
+    const cipher = { ...this.seal({ ...before, ...changes }), organizationId, reprompt, lastKnownRevisionDate: revisionDate };
+    await this.account.put(this.path(), cipher);
+  }
+
+  trash = () => this.account.put(`${this.path()}/delete`);
+  restore = () => this.account.put(`${this.path()}/restore`);
+  delete = () => this.account.call("DELETE", this.path());
+}
+
+/** What the server has stored, asked with the owner's own session and decrypted here. */
+class Org {
+  constructor(owner, id, name, key) {
+    Object.assign(this, { owner, id, name, key });
+  }
+
+  seal = (text) => encrypt(this.key, text);
+  open = (text) => decrypt(this.key, text);
+
+  async createProject(name) {
+    return (await this.owner.post(`api/organizations/${this.id}/projects`, { name: this.seal(name) })).id;
+  }
+
+  /** `raw` replaces fields after the encryption, for damaged entries. */
+  async createSecret(project, name, value, note = "", raw = {}) {
+    const body = { key: this.seal(name), value: this.seal(value), note: this.seal(note), projectIds: project ? [project] : [], ...raw };
+    return (await this.owner.post(`api/organizations/${this.id}/secrets`, body)).id;
+  }
+
+  /** `access` has the ids of projects with "read" or "write". */
+  async createMachine(name, access = {}, mayChangeVault = false) {
+    const projectGrantedPolicyRequests = Object.entries(access).map(([grantedId, level]) => ({ grantedId, read: true, write: level === "write" }));
+    return (await this.owner.post(`api/organizations/${this.id}/service-accounts`, { name: this.seal(name), projectGrantedPolicyRequests, mayChangeVault })).id;
+  }
+
+  /** Connects a secret with a value of an entry, and copies it. `field` is "password" or the name of a custom field. */
+  async connect(secretId, entry, field = "password") {
+    const custom = !["password", "username", "notes"].includes(field);
+    const content = await entry.read();
+    const { revisionDate } = await this.owner.get(`api/ciphers/${entry.id}`);
+    await this.owner.put(`api/secrets/${secretId}`, {
+      value: this.seal(custom ? content.fields[field] : content[field]),
+      link: { cipherId: entry.id, field: custom ? "custom" : field, fieldName: custom ? this.seal(field) : null, cipherRevisionDate: revisionDate },
+    });
+  }
+
+  /** `null` for a secret without a connection. */
+  async link(secretId) {
+    return (await this.owner.get(`api/secrets/${secretId}`)).link ?? null;
+  }
+
+  async linkState(secretId) {
+    return (await this.link(secretId))?.state ?? null;
+  }
+
+  async projects() {
+    const { data } = await this.owner.get(`api/organizations/${this.id}/projects`);
+    return data.map(({ name }) => this.open(name)).sort();
+  }
+
+  async projectId(name) {
+    const { data } = await this.owner.get(`api/organizations/${this.id}/projects`);
+    return data.find((project) => this.open(project.name) === name)?.id;
+  }
+
+  async secretId(name) {
+    const { secrets } = await this.owner.get(`api/organizations/${this.id}/secrets`);
+    return secrets.find((secret) => this.open(secret.key) === name)?.id;
+  }
+
+  async secret(id) {
+    const secret = await this.owner.get(`api/secrets/${id}`);
+    return {
+      name: this.open(secret.key), value: this.open(secret.value), note: this.open(secret.note),
+      project: secret.projects.length ? this.open(secret.projects[0].name) : null,
+    };
+  }
+
+  /** The old values, newest first. */
+  async history(id) {
+    const { data } = await this.owner.get(`api/secrets/${id}/versions`);
+    return data.map(({ value }) => this.open(value));
+  }
+
+  async trash() {
+    const { secrets } = await this.owner.get(`api/secrets/${this.id}/trash`);
+    return secrets.map(({ key }) => this.open(key)).sort();
+  }
+
+  /** The encrypted texts themselves. */
+  async stored(id) {
+    const { key, value, note } = await this.owner.get(`api/secrets/${id}`);
+    return { key, value, note };
+  }
+
+  /** Creates an access token like the web vault does, and returns it. */
+  async createToken(machine, name, expireAt = null) {
+    const seed = randomBytes(16);
+    const tokenKey = Buffer.from(hkdfSync("sha256", seed, "bitwarden-accesstoken", "sm-access-token", 64));
+    const { id, clientSecret } = await this.owner.post(`api/service-accounts/${machine}/access-tokens`, {
+      name: this.seal(name),
+      encryptedPayload: encrypt(tokenKey, JSON.stringify({ encryptionKey: base64(this.key) })),
+      key: this.seal(base64(tokenKey)),
+      expireAt,
+    });
+    return `0.${id}.${clientSecret}:${base64(seed)}`;
+  }
+
+  /** Each machine account with its access, and its tokens with their expiry. */
+  async machines() {
+    const { data } = await this.owner.get(`api/organizations/${this.id}/service-accounts`);
+    const { data: projects } = await this.owner.get(`api/organizations/${this.id}/projects`);
+    const result = {};
+    for (const { id, name } of data) {
+      const { grantedProjectPolicies } = await this.owner.get(`api/service-accounts/${id}/granted-policies`);
+      const { data: tokens } = await this.owner.get(`api/service-accounts/${id}/access-tokens`);
+      const access = grantedProjectPolicies.map(({ accessPolicy }) => [
+        this.open(projects.find((project) => project.id === accessPolicy.grantedProjectId).name), accessPolicy.write ? "write" : "read",
+      ]);
+      result[this.open(name)] = {
+        access: Object.fromEntries(access.sort()),
+        tokens: Object.fromEntries(tokens.map((token) => [this.open(token.name), token.expireAt])),
+      };
+    }
+    return result;
+  }
+}
+
+// vwsm
+
+/** vwsm doesn't trust the certificate of the test, but it takes HTTP on this computer. So this passes it on. */
+const forwarder = createServer(async (incoming, outgoing) => {
+  const { method, headers, url } = incoming;
+  const body = Buffer.concat(await incoming.toArray());
+  const upstream = httpsRequest(SERVER + url, { method, headers }, (response) => {
+    outgoing.writeHead(response.statusCode, response.headers);
+    response.pipe(outgoing);
+  });
+  upstream.on("error", () => outgoing.destroy());
+  upstream.end(body);
+});
+forwarder.listen(0, "127.0.0.1").unref();
+
+function runVwsm(env, args, stdin) {
+  // Its own folder, since vwsm remembers a device id
+  const home = setting("SM_HOME");
+  const address = `http://127.0.0.1:${forwarder.address().port}`;
+  return new Promise((resolve, reject) => {
+    const child = spawn(setting("VWSM"), args, { env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: home, VWSM_SERVER: address, ...env } });
+    let [stdout, stderr] = ["", ""];
+    child.stdout.setEncoding("utf8").on("data", (text) => (stdout += text));
+    child.stderr.setEncoding("utf8").on("data", (text) => (stderr += text));
+    child.on("error", reject);
+    child.on("close", (code) => resolve({ code, stdout, stderr }));
+    child.stdin.on("error", () => {});
+    child.stdin.end(stdin);
+  });
+}
+
+export const vwsmResult = (token, args, stdin = "") => runVwsm({ VWSM_ACCESS_TOKEN: token }, args, stdin);
+
+async function output(result) {
+  const { code, stdout, stderr } = await result;
+  assert.equal(code, 0, stderr);
+  return stdout;
+}
+
+/** As a machine, with its token. */
+export const vwsm = (token, args, stdin) => output(vwsmResult(token, args, stdin));
+
+/** As an Owner or Admin, with the master password. */
+export const vwsmAdmin = (account, args, stdin = "") =>
+  output(runVwsm({ VWSM_EMAIL: account.email, VWSM_PASSWORD: PASSWORD }, ["admin", ...args], stdin));
+
+// The database
+
+/** Changes one byte of an encrypted text, so that it can't be decrypted any more. `column` is one of `table`. */
+export function damage(table, id, column) {
+  const database = new DatabaseSync(join(setting("SM_DATA"), "db.sqlite3"), { timeout: 5_000 });
+  try {
+    const { text } = database.prepare(`SELECT ${column} AS text FROM ${table} WHERE uuid = ?`).get(id);
+    const [iv, body, mac] = text.slice(2).split("|");
+    const bytes = Buffer.from(mac, "base64");
+    bytes[0] ^= 1;
+    const damaged = `2.${iv}|${body}|${base64(bytes)}`;
+    assert.equal(database.prepare(`UPDATE ${table} SET ${column} = ? WHERE uuid = ?`).run(damaged, id).changes, 1);
+    return damaged;
+  } finally {
+    database.close();
+  }
+}

@@ -1,0 +1,1173 @@
+//! The calls to the server. Everything is encrypted before it is sent and decrypted after it is received.
+
+use std::{
+    io::IsTerminal,
+    net::{Ipv4Addr, Ipv6Addr},
+    num::NonZeroU32,
+};
+
+use anyhow::{Context, Result, anyhow, bail};
+#[allow(deprecated)]
+use bitwarden_crypto::{
+    BitwardenLegacyKeyBytes, EncString, HashPurpose, Kdf, KeyDecryptable, KeyEncryptable, MasterKey,
+    Pkcs8PrivateKeyBytes, PrivateKey, SymmetricCryptoKey, UnsignedSharedKey,
+};
+use chrono::{DateTime, SecondsFormat, Utc};
+use serde_json::{Value, json};
+use ureq::http::StatusCode;
+use url::{Host, Url};
+use uuid::Uuid;
+
+use crate::{
+    names::printable,
+    token::{AccessToken, Seed},
+};
+
+/// The Bitwarden client version the server asks for at login. V2 encryption, which we don't support, starts at 2026.10.1,
+/// so with this the server refuses those accounts with a clear message.
+const CLIENT_VERSION: &str = "2026.10.0";
+
+const LOGIN: &str = "/identity/connect/token";
+
+pub struct Client {
+    agent: ureq::Agent,
+    server: String,
+    bearer: Option<String>,
+}
+
+impl Client {
+    pub fn new(server: &str) -> Result<Self> {
+        let (server, is_loopback) = check_server(server)?;
+        // A redirect could send the login somewhere else
+        let mut config = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .accept("application/json")
+            .max_redirects(0)
+            .https_only(server.starts_with("https://"));
+        if is_loopback {
+            // http through a proxy would leave this computer unencrypted
+            config = config.proxy(None);
+        }
+        Ok(Self {
+            agent: config.build().into(),
+            server,
+            bearer: None,
+        })
+    }
+
+    pub fn get(&self, path: &str) -> Result<Value> {
+        self.get_with(path, &[])
+    }
+
+    pub fn get_with(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        let mut request = self.agent.get(format!("{}{path}", self.server)).query_pairs(query.iter().copied());
+        if let Some(bearer) = &self.bearer {
+            request = request.header("Authorization", format!("Bearer {bearer}"));
+        }
+        parse(path, request.call()?)
+    }
+
+    pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(self.agent.post(format!("{}{path}", self.server)), path, body)
+    }
+
+    pub fn put(&self, path: &str, body: &Value) -> Result<Value> {
+        self.send(self.agent.put(format!("{}{path}", self.server)), path, body)
+    }
+
+    fn send(
+        &self,
+        mut request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value> {
+        if let Some(bearer) = &self.bearer {
+            request = request.header("Authorization", format!("Bearer {bearer}"));
+        }
+        parse(path, request.send_json(body)?)
+    }
+
+    fn request_login(&self, form: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
+        let request =
+            self.agent.post(format!("{}{LOGIN}", self.server)).header("Bitwarden-Client-Version", CLIENT_VERSION);
+        let mut response = request.send_form(form.iter().copied())?;
+        let status = response.status();
+        // An error isn't always JSON, for example from a proxy
+        let json = serde_json::from_str(&response.body_mut().read_to_string()?).unwrap_or(Value::Null);
+        Ok((status, json))
+    }
+
+    fn login(&mut self, form: &[(&str, &str)]) -> Result<Value> {
+        let (status, json) = self.request_login(form)?;
+        self.finish_login(status, json, form)
+    }
+
+    fn finish_login(&mut self, status: StatusCode, json: Value, form: &[(&str, &str)]) -> Result<Value> {
+        if !status.is_success() {
+            bail!("{LOGIN}: {} {}", status.as_u16(), login_error(status, &json, form))
+        }
+        self.bearer = Some(text(&json, "access_token")?.to_owned());
+        Ok(json)
+    }
+
+    /// Two requests if the account has a two-factor login: the server only tells after the first one.
+    fn password_login(&mut self, email: &str, hash: &str, device: &str) -> Result<Value> {
+        let mut form = vec![
+            ("grant_type", "password"),
+            ("scope", "api offline_access"),
+            ("client_id", "cli"),
+            ("username", email),
+            ("password", hash),
+            ("device_identifier", device),
+            ("device_name", "vwsm"),
+            ("device_type", "24"),
+        ];
+        let (status, json) = self.request_login(&form)?;
+        let Some(providers) = two_factor_providers(status, &json) else {
+            return self.finish_login(status, json, &form);
+        };
+        let provider = choose_provider(providers)?;
+        let code = self.two_factor_code(provider, email, hash, device)?;
+        if code.trim().is_empty() {
+            bail!("The two-factor code is empty")
+        }
+        form.extend([("two_factor_provider", provider), ("two_factor_token", code.trim())]);
+        self.login(&form)
+    }
+
+    fn two_factor_code(&self, provider: &str, email: &str, hash: &str, device: &str) -> Result<String> {
+        match std::env::var("VWSM_TOTP") {
+            Ok(code) => return Ok(code),
+            Err(std::env::VarError::NotUnicode(_)) => bail!("VWSM_TOTP is not valid UTF-8"),
+            Err(std::env::VarError::NotPresent) => {}
+        }
+        // The prompt uses the terminal itself, so stdin can still be a pipe with the value of a secret
+        if !std::io::stdin().is_terminal() && !std::io::stderr().is_terminal() {
+            bail!("This account needs a two-factor code. Without a terminal, set VWSM_TOTP")
+        }
+        let prompt = if provider == EMAIL {
+            // Only here, since each new email makes the code of the last one invalid
+            let body = json!({ "email": email, "masterPasswordHash": hash, "deviceIdentifier": device });
+            self.post("/api/two-factor/send-email-login", &body).context("Can't request the two-factor email")?;
+            "Code from the email: "
+        } else {
+            "Code from the authenticator app: "
+        };
+        Ok(rpassword::prompt_password(prompt)?)
+    }
+}
+
+/// Why the login was refused, as the server says it. That must not repeat a secret from the request, since it ends up on
+/// the terminal and in logs.
+fn login_error(status: StatusCode, json: &Value, form: &[(&str, &str)]) -> String {
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        return "Too many logins, wait a minute and try again".to_owned();
+    }
+    if json["error"] == "invalid_client_version" {
+        return "This account uses V2 encryption, which isn't supported".to_owned();
+    }
+    let message = json["message"].as_str().or(json["ErrorModel"]["Message"].as_str()).unwrap_or("no message");
+    let has_secret = form.iter().any(|(field, value)| {
+        ["password", "client_secret", "two_factor_token"].contains(field) && message.contains(value)
+    });
+    if has_secret {
+        "The login was refused".to_owned()
+    } else {
+        printable(message)
+    }
+}
+
+const AUTHENTICATOR: &str = "0";
+const EMAIL: &str = "1";
+
+/// The methods the account can use, if the server asks for a code.
+fn two_factor_providers(status: StatusCode, json: &Value) -> Option<&[Value]> {
+    if status != StatusCode::BAD_REQUEST
+        || json["error"] != "invalid_grant"
+        || json["error_description"] != "Two factor required."
+    {
+        return None;
+    }
+    let providers = json["TwoFactorProviders"].as_array()?;
+    (!providers.is_empty() && providers.iter().all(Value::is_string)).then_some(providers)
+}
+
+fn choose_provider(providers: &[Value]) -> Result<&'static str> {
+    // The app first, it doesn't need another request
+    for id in [AUTHENTICATOR, EMAIL] {
+        if providers.iter().any(|provider| provider == id) {
+            return Ok(id);
+        }
+    }
+    let names: Vec<_> = providers
+        .iter()
+        .map(|provider| match provider.as_str() {
+            Some("2") => "Duo",
+            Some("3") => "YubiKey",
+            Some("4") => "security key (U2F)",
+            Some("6") => "organization Duo",
+            Some("7") => "security key (WebAuthn)",
+            _ => "unknown method",
+        })
+        .collect();
+    bail!("These two-factor methods are not supported yet: {}", names.join(", "))
+}
+
+fn parse(path: &str, mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
+    let status = response.status();
+    let body = response.body_mut().read_to_string()?;
+    let json = serde_json::from_str(&body);
+    if status.is_success() {
+        // Some endpoints answer nothing
+        return if body.is_empty() {
+            Ok(Value::Null)
+        } else {
+            json.with_context(|| format!("{path}: not JSON"))
+        };
+    }
+    let json: Value = json.unwrap_or(Value::Null);
+    let message = json["message"].as_str().or(json["ErrorModel"]["Message"].as_str()).unwrap_or("no message");
+    bail!("{path}: {} {}", status.as_u16(), printable(message))
+}
+
+/// The address without the slash at the end, and whether it is this computer. Anything else has to use https, since the
+/// login goes there.
+fn check_server(server: &str) -> Result<(String, bool)> {
+    let url = Url::parse(server).context("The address of the server is invalid")?;
+    // `http://localhost:x@example.com` goes to example.com
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("The address of the server must not have a user name or password")
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        bail!("The address of the server must not have a query or fragment")
+    }
+    let is_loopback = match url.host() {
+        Some(Host::Domain(name)) => name == "localhost",
+        Some(Host::Ipv4(ip)) => ip == Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(ip)) => ip == Ipv6Addr::LOCALHOST,
+        None => bail!("The address of the server has no host"),
+    };
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        _ => bail!("The server has to use https"),
+    }
+    // What was checked, not what was typed
+    Ok((url.as_str().trim_end_matches('/').to_owned(), is_loopback))
+}
+
+/// Vaultwarden answers some endpoints in PascalCase, so look for both.
+fn text<'a>(json: &'a Value, name: &str) -> Result<&'a str> {
+    let mut pascal = name.to_owned();
+    pascal[..1].make_ascii_uppercase();
+    json[name].as_str().or(json[&pascal].as_str()).ok_or_else(|| anyhow!("The answer has no {name}"))
+}
+
+fn data(list: &Value) -> Result<&Vec<Value>> {
+    list["data"].as_array().ok_or_else(|| anyhow!("The answer has no data"))
+}
+
+/// The bulk endpoints answer 200 with an error for each id. An answer which doesn't name the id isn't a success either.
+fn check_bulk(answer: &Value, id: &str) -> Result<()> {
+    let result = data(answer)?.iter().find(|result| result["id"].as_str() == Some(id));
+    match result.map(|result| result["error"].as_str()) {
+        Some(None) => Ok(()),
+        Some(Some(error)) => bail!("{id}: {error}"),
+        None => bail!("{id}: no result"),
+    }
+}
+
+/// Like the server writes dates.
+fn format_date(date: DateTime<Utc>) -> String {
+    date.to_rfc3339_opts(SecondsFormat::Micros, true)
+}
+
+pub fn decrypt(value: &str, key: &SymmetricCryptoKey) -> Result<String> {
+    let value: EncString = value.parse()?;
+    Ok(value.decrypt_with_key(key)?)
+}
+
+pub fn encrypt(value: &str, key: &SymmetricCryptoKey) -> Result<String> {
+    Ok(value.encrypt_with_key(key)?.to_string())
+}
+
+/// The key the password of a connected vault entry is encrypted with: its own one, or else the organization key.
+fn entry_key(entry: &Value, org_key: &SymmetricCryptoKey) -> Option<SymmetricCryptoKey> {
+    let wrapped = match &entry["key"] {
+        Value::Null => return Some(org_key.clone()),
+        wrapped => wrapped.as_str()?.parse::<EncString>().ok()?,
+    };
+    let key: Vec<u8> = wrapped.decrypt_with_key(org_key).ok()?;
+    SymmetricCryptoKey::try_from(&BitwardenLegacyKeyBytes::from(key)).ok()
+}
+
+/// The new value for the connected vault entry too, if the server lets this machine write it. With the revision of the
+/// entry which was read, so the server leaves the entry alone if it changed since then.
+fn vault_password(secret: &Value, org_key: &SymmetricCryptoKey, value: &str) -> Result<Option<Value>> {
+    let entry = &secret["vaultEntry"];
+    // A password is one line. Something else, like the output of a command which failed, is for a person to decide.
+    if entry["mayChange"] != true || value.is_empty() || value.contains(['\r', '\n']) {
+        return Ok(None);
+    }
+    // Never with another key: the entry would become unreadable
+    let Some(key) = entry_key(entry, org_key) else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "password": encrypt(value, &key)?,
+        "lastKnownRevisionDate": text(entry, "revisionDate")?,
+    })))
+}
+
+/// What happened to a connected vault entry when the value of a secret changed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Vault {
+    /// Also with a server which doesn't know connected secrets
+    NotConnected,
+    Changed,
+    NotChanged,
+}
+
+impl Vault {
+    fn from_answer(answer: &Value) -> Self {
+        if answer["vaultEntryChanged"] == true {
+            Self::Changed
+        } else if answer["connected"] == true {
+            Self::NotChanged
+        } else {
+            Self::NotConnected
+        }
+    }
+}
+
+pub struct Org {
+    pub id: String,
+    pub name: String,
+    pub key: SymmetricCryptoKey,
+}
+
+/// A user, logged in with the master password.
+pub struct UserSession {
+    pub client: Client,
+    pub orgs: Vec<Org>,
+}
+
+impl UserSession {
+    pub fn login(server: &str, email: &str, password: &str) -> Result<Self> {
+        let mut client = Client::new(server)?;
+        let prelogin = client.post("/identity/accounts/prelogin", &json!({ "email": email }))?;
+        let number = |name: &str| {
+            prelogin[name]
+                .as_u64()
+                .and_then(|n| NonZeroU32::new(n.try_into().ok()?))
+                .ok_or_else(|| anyhow!("No {name}"))
+        };
+        let kdf = match prelogin["kdf"].as_u64() {
+            Some(0) => Kdf::PBKDF2 {
+                iterations: number("kdfIterations")?,
+            },
+            Some(1) => Kdf::Argon2id {
+                iterations: number("kdfIterations")?,
+                memory: number("kdfMemory")?,
+                parallelism: number("kdfParallelism")?,
+            },
+            _ => bail!("Unknown KDF"),
+        };
+        let master_key = MasterKey::derive(password, email, &kdf)?;
+        let hash = master_key.derive_master_key_hash(password.as_bytes(), HashPurpose::ServerAuthorization).to_string();
+        let login = client.password_login(email, &hash, &crate::device::id().to_string())?;
+
+        let user_key =
+            master_key.decrypt_user_key(text(&login, "key")?.parse()?).context("Can't unlock the user key")?;
+        let private_key: EncString = text(&login, "privateKey")?.parse()?;
+        let private_key: Vec<u8> = private_key.decrypt_with_key(&user_key).context("Can't unlock the private key")?;
+        let private_key = PrivateKey::from_der(&Pkcs8PrivateKeyBytes::from(private_key.as_slice()))?;
+
+        let profile = client.get("/api/accounts/profile")?;
+        let mut orgs = Vec::new();
+        for org in profile["organizations"].as_array().into_iter().flatten() {
+            // Not confirmed yet, so there is no key
+            let Some(wrapped) = org["key"].as_str().filter(|key| !key.is_empty()) else {
+                continue;
+            };
+            let wrapped: UnsignedSharedKey = wrapped.parse()?;
+            #[allow(deprecated)]
+            let key = wrapped.decapsulate_key_unsigned(&private_key).context("Can't unlock an organization key")?;
+            orgs.push(Org {
+                id: text(org, "id")?.to_owned(),
+                name: text(org, "name")?.to_owned(),
+                key,
+            });
+        }
+        Ok(Self {
+            client,
+            orgs,
+        })
+    }
+
+    pub fn org(&self, id: &str) -> Result<&Org> {
+        self.orgs.iter().find(|org| org.id == id).ok_or_else(|| anyhow!("You are not in that organization"))
+    }
+
+    pub fn create_project(&self, org: &Org, name: &str) -> Result<String> {
+        let body = json!({ "name": encrypt(name, &org.key)? });
+        let project = self.client.post(&format!("/api/organizations/{}/projects", org.id), &body)?;
+        Ok(text(&project, "id")?.to_owned())
+    }
+
+    pub fn rename_project(&self, org: &Org, project: &str, name: &str) -> Result<()> {
+        self.client.put(&format!("/api/projects/{project}"), &json!({ "name": encrypt(name, &org.key)? }))?;
+        Ok(())
+    }
+
+    pub fn delete_project(&self, project: &str) -> Result<()> {
+        check_bulk(&self.client.post("/api/projects/delete", &json!([project]))?, project)
+    }
+
+    /// Id and name.
+    pub fn list_machines(&self, org: &Org) -> Result<Vec<(String, String)>> {
+        let list = self.client.get(&format!("/api/organizations/{}/service-accounts", org.id))?;
+        data(&list)?.iter().map(|m| Ok((text(m, "id")?.to_owned(), decrypt(text(m, "name")?, &org.key)?))).collect()
+    }
+
+    pub fn rename_machine(&self, org: &Org, machine: &str, name: &str) -> Result<()> {
+        self.client.put(&format!("/api/service-accounts/{machine}"), &json!({ "name": encrypt(name, &org.key)? }))?;
+        Ok(())
+    }
+
+    /// Its access tokens and grants go with it.
+    pub fn delete_machine(&self, machine: &str) -> Result<()> {
+        check_bulk(&self.client.post("/api/service-accounts/delete", &json!([machine]))?, machine)
+    }
+
+    /// Creates it together with what it has access to, so a refused grant leaves nothing behind. The bool allows
+    /// writing.
+    pub fn create_machine(&self, org: &Org, name: &str, projects: &[(&str, bool)]) -> Result<String> {
+        let body = json!({ "name": encrypt(name, &org.key)?, "projectGrantedPolicyRequests": grants(projects) });
+        let account = self.client.post(&format!("/api/organizations/{}/service-accounts", org.id), &body)?;
+        Ok(text(&account, "id")?.to_owned())
+    }
+
+    /// Replaces what the machine account has access to. The bool allows writing.
+    pub fn set_grants(&self, machine: &str, projects: &[(&str, bool)]) -> Result<()> {
+        let body = json!({ "projectGrantedPolicyRequests": grants(projects) });
+        self.client.put(&format!("/api/service-accounts/{machine}/granted-policies"), &body)?;
+        Ok(())
+    }
+
+    pub fn create_token(
+        &self,
+        org: &Org,
+        machine: &str,
+        name: &str,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<AccessToken> {
+        let seed = Seed::random();
+        let (payload, key) = seed.wrap(&org.key)?;
+        let body = json!({
+            "name": encrypt(name, &org.key)?,
+            "encryptedPayload": payload.to_string(),
+            "key": key.to_string(),
+            "expireAt": expires_at.map(format_date),
+        });
+        let token = self.client.post(&format!("/api/service-accounts/{machine}/access-tokens"), &body)?;
+        Ok(AccessToken {
+            id: text(&token, "id")?.parse()?,
+            client_secret: text(&token, "clientSecret")?.to_owned(),
+            seed,
+        })
+    }
+
+    pub fn list_tokens(&self, org: &Org, machine: &str) -> Result<Vec<TokenInfo>> {
+        let list = self.client.get(&format!("/api/service-accounts/{machine}/access-tokens"))?;
+        data(&list)?
+            .iter()
+            .map(|token| {
+                Ok(TokenInfo {
+                    id: text(token, "id")?.to_owned(),
+                    name: decrypt(text(token, "name")?, &org.key)?,
+                    expires_at: token["expireAt"].as_str().map(str::to_owned),
+                })
+            })
+            .collect()
+    }
+
+    /// Deletes these secrets for good. If one of them isn't in the trash or was changed since then, the server deletes
+    /// none of that request.
+    pub fn empty_trash(&self, org: &Org, trash: &SecretList) -> Result<()> {
+        let seen = trash.secrets.iter().map(|secret| match &secret.revision {
+            Some(revision) => json!({ "id": secret.id, "revisionDate": revision }),
+            None => json!(secret.id),
+        });
+        let secrets: Vec<Value> = seen.chain(trash.unreadable.iter().map(|id| json!(id))).collect();
+        // What the server accepts at once
+        for secrets in secrets.chunks(500) {
+            self.client.post(&format!("/api/secrets/{}/trash/empty", org.id), &json!(secrets))?;
+        }
+        Ok(())
+    }
+
+    /// Newest first, and at most [`MAX_EVENTS`].
+    pub fn events(&self, org: &Org, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<Event>> {
+        let query = [("start", &*format_date(start)), ("end", &*format_date(end))];
+        let list = self.client.get_with(&format!("/api/organizations/{}/sm-events", org.id), &query)?;
+        Ok(data(&list)?.iter().map(Event::from_json).collect())
+    }
+
+    pub fn trash(&self, org: &Org) -> Result<SecretList> {
+        let list = self.client.get(&format!("/api/secrets/{}/trash", org.id))?;
+        SecretList::from_json(&list, &org.key, None)
+    }
+
+    pub fn restore(&self, org: &Org, secret: &str) -> Result<()> {
+        self.client.post(&format!("/api/secrets/{}/trash/restore", org.id), &json!([secret]))?;
+        Ok(())
+    }
+
+    pub fn revoke_token(&self, machine: &str, token: &str) -> Result<()> {
+        self.client
+            .post(&format!("/api/service-accounts/{machine}/access-tokens/revoke"), &json!({ "ids": [token] }))?;
+        Ok(())
+    }
+}
+
+fn grants(projects: &[(&str, bool)]) -> Vec<Value> {
+    projects.iter().map(|(id, write)| json!({ "grantedId": id, "read": true, "write": write })).collect()
+}
+
+pub struct TokenInfo {
+    pub id: String,
+    pub name: String,
+    pub expires_at: Option<String>,
+}
+
+/// The server leaves out older ones without saying so.
+pub const MAX_EVENTS: usize = 200;
+
+/// Who did what and when. The server only knows ids here, no names.
+pub struct Event {
+    pub date: String,
+    pub kind: i64,
+    /// The ids of the actor and the object and the IP address, with the name of the field they came in. The machine
+    /// account is the actor if there is no `actingUserId`
+    pub ids: Vec<(&'static str, String)>,
+}
+
+impl Event {
+    const ID_FIELDS: [&str; 5] = ["actingUserId", "serviceAccountId", "secretId", "projectId", "ipAddress"];
+
+    fn from_json(json: &Value) -> Self {
+        Self {
+            date: json["date"].as_str().unwrap_or("unknown date").to_owned(),
+            kind: json["type"].as_i64().unwrap_or_default(),
+            ids: Self::ID_FIELDS
+                .into_iter()
+                .filter_map(|field| Some((field, json[field].as_str()?.to_owned())))
+                .collect(),
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self.kind {
+            2100 => "secret read",
+            2101 => "secret created",
+            2102 => "secret edited",
+            2103 => "secret deleted",
+            2104 => "secret deleted for good",
+            2105 => "secret restored",
+            2200 => "project read",
+            2201 => "project created",
+            2202 => "project edited",
+            2203 => "project deleted",
+            2304 => "machine created",
+            2305 => "machine deleted",
+            // Only this fork has these
+            2490 => "token created",
+            2491 => "token revoked",
+            2492 => "machine access changed",
+            2493 => "machine renamed",
+            _ => "other",
+        }
+    }
+}
+
+/// A machine account, logged in with an access token.
+pub struct MachineSession {
+    pub client: Client,
+    pub org: Org,
+}
+
+impl MachineSession {
+    pub fn login(server: &str, token: &AccessToken) -> Result<Self> {
+        let mut client = Client::new(server)?;
+        let login = client.login(&[
+            ("grant_type", "client_credentials"),
+            ("scope", "api.secrets"),
+            ("client_id", &token.id.to_string()),
+            ("client_secret", &token.client_secret),
+        ])?;
+        let key = token.unwrap_org_key(text(&login, "encrypted_payload")?)?;
+
+        let payload = text(&login, "access_token")?.split('.').nth(1).ok_or_else(|| anyhow!("Not a JWT"))?;
+        let claims: Value = serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes())?)?;
+        let id = text(&claims, "organization")?.to_owned();
+        Ok(Self {
+            client,
+            org: Org {
+                id,
+                name: String::new(),
+                key,
+            },
+        })
+    }
+}
+
+pub struct Secret {
+    pub id: String,
+    pub name: String,
+    /// Missing in lists. The password of the connected vault entry, if that one is newer and the server sent it
+    pub value: Option<String>,
+    /// The vault entry was changed, and `value` doesn't have that change
+    pub outdated: bool,
+    pub note: Option<String>,
+    pub project: Option<String>,
+    /// When it was last changed, as the server wrote it
+    pub revision: Option<String>,
+}
+
+impl Secret {
+    fn from_json(json: &Value, key: &SymmetricCryptoKey) -> Result<Self> {
+        let id = text(json, "id")?;
+        Self::decrypt_json(json, key, id).with_context(|| format!("The secret {id} can't be decrypted"))
+    }
+
+    fn decrypt_json(json: &Value, key: &SymmetricCryptoKey, id: &str) -> Result<Self> {
+        let optional = |name: &str| json[name].as_str().map(|value| decrypt(value, key)).transpose();
+        let stored = optional("value")?;
+        let entry = &json["vaultEntry"];
+        let vault = entry["password"].as_str().and_then(|password| decrypt(password, &entry_key(entry, key)?).ok());
+        let outdated = vault.is_none() && (json["outdated"] == true || !entry["password"].is_null());
+        Ok(Self {
+            id: id.to_owned(),
+            name: decrypt(text(json, "key")?, key)?,
+            value: vault.or(stored),
+            outdated,
+            note: optional("note")?,
+            project: json["projects"][0]["id"].as_str().map(str::to_owned),
+            revision: json["revisionDate"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+pub struct SecretList {
+    pub secrets: Vec<Secret>,
+    /// Ids of the ones which can't be decrypted. Everybody with write access can create one, so it must not break the
+    /// list for the others
+    pub unreadable: Vec<String>,
+}
+
+impl SecretList {
+    /// The project is compared before anything is decrypted, so another project can't get in the way.
+    fn from_json(list: &Value, key: &SymmetricCryptoKey, project: Option<&Uuid>) -> Result<Self> {
+        let project = project.map(Uuid::to_string);
+        let all = list["secrets"].as_array().ok_or_else(|| anyhow!("The answer has no secrets"))?;
+        let mut result = Self {
+            secrets: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        for json in all {
+            if project.is_some() && json["projects"][0]["id"].as_str() != project.as_deref() {
+                continue;
+            }
+            match Secret::from_json(json, key) {
+                Ok(secret) => result.secrets.push(secret),
+                Err(_) => result.unreadable.push(text(json, "id")?.to_owned()),
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// Only sends what changes, so it can't undo what somebody else changes at the same time. With `if_revision`, the server
+/// refuses it with 409 if the secret was changed since then.
+///
+/// A new value is also for the connected vault entry, which needs the secret to be read first.
+pub fn edit_secret(
+    client: &Client,
+    org: &Org,
+    id: &Uuid,
+    name: Option<&str>,
+    value: Option<&str>,
+    if_revision: Option<DateTime<Utc>>,
+) -> Result<Vault> {
+    let mut body = json!({});
+    if let Some(name) = name {
+        body["key"] = encrypt(name, &org.key)?.into();
+    }
+    if let Some(value) = value {
+        body["value"] = encrypt(value, &org.key)?.into();
+        let secret = client.get(&format!("/api/secrets/{id}"))?;
+        if let Some(password) = vault_password(&secret, &org.key, value)? {
+            body["vaultPassword"] = password;
+        }
+    }
+    if let Some(revision) = if_revision {
+        body["lastKnownRevisionDate"] = format_date(revision).into();
+    }
+    let answer = client.put(&format!("/api/secrets/{id}"), &body)?;
+    Ok(value.map_or(Vault::NotConnected, |_| Vault::from_answer(&answer)))
+}
+
+/// Moves it to the trash.
+pub fn delete_secret(client: &Client, id: &Uuid) -> Result<()> {
+    let id = id.to_string();
+    check_bulk(&client.post("/api/secrets/delete", &json!([id]))?, &id)
+}
+
+/// The value a secret had before an edit.
+pub struct Version {
+    pub id: String,
+    /// Missing if it can't be decrypted
+    pub value: Option<String>,
+    pub date: String,
+    /// The id of the user or machine account, if the server knows it
+    pub editor: Option<String>,
+}
+
+/// Newest first.
+pub fn list_versions(client: &Client, org: &Org, id: &Uuid) -> Result<Vec<Version>> {
+    let list = client.get(&format!("/api/secrets/{id}/versions"))?;
+    data(&list)?
+        .iter()
+        .map(|version| {
+            let editor = version["editorServiceAccountId"].as_str().map(|id| format!("machine {id}"));
+            let editor = editor.or(version["editorOrganizationUserId"].as_str().map(|id| format!("member {id}")));
+            Ok(Version {
+                id: text(version, "id")?.to_owned(),
+                value: decrypt(text(version, "value")?, &org.key).ok(),
+                date: text(version, "versionDate")?.to_owned(),
+                editor,
+            })
+        })
+        .collect()
+}
+
+/// Makes the value of that version the current one again, also in the connected vault entry if the server allows that.
+pub fn restore_version(client: &Client, org: &Org, id: &Uuid, version: &Uuid) -> Result<Vault> {
+    let mut body = json!({ "versionId": version });
+    let secret = client.get(&format!("/api/secrets/{id}"))?;
+    if secret["vaultEntry"]["mayChange"] == true {
+        // A version never changes, so this is the value the server restores
+        let wanted = version.to_string();
+        let value = list_versions(client, org, id)?.into_iter().find(|v| v.id == wanted).and_then(|v| v.value);
+        if let Some(value) = value
+            && let Some(password) = vault_password(&secret, &org.key, &value)?
+        {
+            body["vaultPassword"] = password;
+        }
+    }
+    let answer = client.put(&format!("/api/secrets/{id}/versions/restore"), &body)?;
+    Ok(Vault::from_answer(&answer))
+}
+
+/// Projects the caller can read: id, name and whether it can write.
+pub fn list_projects(client: &Client, org: &Org) -> Result<Vec<(String, String, bool)>> {
+    let list = client.get(&format!("/api/organizations/{}/projects", org.id))?;
+    data(&list)?
+        .iter()
+        .map(|p| Ok((text(p, "id")?.to_owned(), decrypt(text(p, "name")?, &org.key)?, p["write"] == true)))
+        .collect()
+}
+
+pub fn create_secret(client: &Client, org: &Org, project: Option<&str>, name: &str, value: &str) -> Result<String> {
+    let body = json!({
+        "key": encrypt(name, &org.key)?,
+        "value": encrypt(value, &org.key)?,
+        "note": encrypt("", &org.key)?,
+        "projectIds": project.into_iter().collect::<Vec<_>>(),
+    });
+    let secret = client.post(&format!("/api/organizations/{}/secrets", org.id), &body)?;
+    Ok(text(&secret, "id")?.to_owned())
+}
+
+pub fn get_secret(client: &Client, org: &Org, id: &Uuid) -> Result<Secret> {
+    Secret::from_json(&client.get(&format!("/api/secrets/{id}"))?, &org.key)
+}
+
+/// The value, and whether it may be outdated. An empty value is one too, but a missing one is an error.
+pub fn get_value(client: &Client, org: &Org, id: &Uuid) -> Result<(String, bool)> {
+    let secret = get_secret(client, org, id)?;
+    let value = secret.value.ok_or_else(|| anyhow!("The answer for the secret {id} has no value"))?;
+    Ok((value, secret.outdated))
+}
+
+/// Without the values, and only of one project if it is given.
+pub fn list_secrets(client: &Client, org: &Org, project: Option<&Uuid>) -> Result<SecretList> {
+    let list = client.get(&format!("/api/organizations/{}/secrets", org.id))?;
+    SecretList::from_json(&list, &org.key, project)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    use super::*;
+
+    #[test]
+    fn a_bulk_answer_must_name_the_id_without_an_error() {
+        let answer = json!({ "data": [{ "id": "a", "error": null }, { "id": "b", "error": "access denied" }] });
+        assert!(check_bulk(&answer, "a").is_ok());
+        assert_eq!(check_bulk(&answer, "b").unwrap_err().to_string(), "b: access denied");
+        assert!(check_bulk(&answer, "c").is_err());
+        assert!(check_bulk(&json!({ "data": [] }), "a").is_err());
+        assert!(check_bulk(&Value::Null, "a").is_err());
+    }
+
+    #[test]
+    fn events_tolerate_missing_and_unknown_fields() {
+        let event = Event::from_json(&json!({
+            "type": 2100, "date": "2026-12-31T00:00:00.000000Z", "serviceAccountId": "m", "secretId": "s",
+            "projectId": null, "new": 1,
+        }));
+        assert_eq!(event.description(), "secret read");
+        assert_eq!(event.ids, [("serviceAccountId", "m".to_owned()), ("secretId", "s".to_owned())]);
+        let empty = Event::from_json(&json!({}));
+        assert_eq!((empty.description(), empty.date.as_str(), empty.ids.len()), ("other", "unknown date", 0));
+    }
+
+    #[test]
+    fn only_https_or_this_computer() {
+        for (server, normalized, is_loopback) in [
+            ("https://vault.example.com", "https://vault.example.com", false),
+            ("https://vault.example.com:8443/base/", "https://vault.example.com:8443/base", false),
+            ("https://localhost", "https://localhost", true),
+            ("http://localhost:8000/", "http://localhost:8000", true),
+            ("http://127.0.0.1:8000", "http://127.0.0.1:8000", true),
+            ("http://[::1]:8000", "http://[::1]:8000", true),
+        ] {
+            assert_eq!(check_server(server).unwrap(), (normalized.to_owned(), is_loopback), "{server}");
+        }
+        for server in [
+            "",
+            "vault.example.com",
+            "ftp://localhost",
+            "http://vault.example.com",
+            "http://localhost:x@evil.example",
+            "http://localhost:8000@evil.example",
+            "http://localhost@evil.example",
+            "http://127.0.0.1:x@evil.example",
+            "http://localhost.evil.example",
+            "http://localhost.",
+            "http://127.0.0.1.evil.example",
+            "http://127.0.0.2",
+            "http://[::2]",
+            "http://evil.example\\@localhost",
+            "http://evil.example#@localhost",
+            "http://evil.example/?localhost",
+            "https://user:password@vault.example.com",
+            "https://vault.example.com/?x=1",
+            "https://vault.example.com/#x",
+        ] {
+            assert!(check_server(server).is_err(), "{server}");
+        }
+    }
+
+    /// What a test server got: the first line and the body.
+    type Request = (String, Value);
+
+    /// A server which answers one request only, and returns what it got.
+    fn answer(status: &str, header: &str, body: &Value) -> (Client, std::thread::JoinHandle<Request>) {
+        let (client, server) = answers(vec![http(status, header, body)]);
+        (client, std::thread::spawn(move || server.join().unwrap().remove(0)))
+    }
+
+    fn http(status: &str, header: &str, body: &Value) -> String {
+        let body = body.to_string();
+        let length = body.len();
+        format!("HTTP/1.1 {status}\r\n{header}Connection: close\r\nContent-Length: {length}\r\n\r\n{body}")
+    }
+
+    /// A server which gives these answers to as many requests, in this order.
+    fn answers(answers: Vec<String>) -> (Client, std::thread::JoinHandle<Vec<Request>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = Client::new(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            let one = |answer: String| {
+                let mut stream = BufReader::new(listener.accept().unwrap().0);
+                let mut lines = Vec::new();
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    lines.push(line.trim().to_ascii_lowercase());
+                }
+                let len = lines.iter().find_map(|line| line.strip_prefix("content-length: ")).unwrap_or("0");
+                let mut request = vec![0; len.parse().unwrap()];
+                stream.read_exact(&mut request).unwrap();
+                stream.get_mut().write_all(answer.as_bytes()).unwrap();
+                (lines.remove(0), serde_json::from_slice(&request).unwrap_or(Value::Null))
+            };
+            answers.into_iter().map(one).collect()
+        });
+        (client, server)
+    }
+
+    /// The answers of the server, and then what it got.
+    fn ok(bodies: &[Value]) -> (Client, std::thread::JoinHandle<Vec<Request>>) {
+        answers(bodies.iter().map(|body| http("200 OK", "", body)).collect())
+    }
+
+    fn new_key() -> SymmetricCryptoKey {
+        SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::Aes256CbcHmac)
+    }
+
+    /// Like the server sends it: the own key of the entry wrapped with the organization key, or null.
+    fn entry(org: &Org, own: Option<&SymmetricCryptoKey>, password: Option<&str>, may_change: bool) -> Value {
+        let wrapped = own.map(|key| {
+            let bytes = data_encoding::BASE64.decode(key.to_base64().to_string().as_bytes()).unwrap();
+            (&BitwardenLegacyKeyBytes::from(bytes)).encrypt_with_key(&org.key).unwrap().to_string()
+        });
+        let password = password.map(|password| encrypt(password, own.unwrap_or(&org.key)).unwrap());
+        json!({
+            "password": password, "key": wrapped, "mayChange": may_change,
+            "revisionDate": "2026-12-31T01:02:03.000004Z",
+        })
+    }
+
+    fn secret(org: &Org, value: &str, outdated: bool, entry: Value) -> Value {
+        json!({
+            "id": Uuid::from_u128(1), "key": encrypt("NAME", &org.key).unwrap(),
+            "value": encrypt(value, &org.key).unwrap(), "connected": true, "outdated": outdated, "vaultEntry": entry,
+        })
+    }
+
+    #[test]
+    fn the_password_of_the_vault_entry_replaces_the_value() {
+        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
+        let read = |answer: Value| {
+            let (client, server) = ok(&[answer]);
+            let value = get_value(&client, &org, &id).unwrap();
+            server.join().unwrap();
+            value
+        };
+        let new = ("new".to_owned(), false);
+        let old = |outdated| ("old".to_owned(), outdated);
+        for key in [Some(&own), None] {
+            assert_eq!(read(secret(&org, "old", true, entry(&org, key, Some("new"), false))), new);
+        }
+        // Allowed to change, but nothing new to read
+        assert_eq!(read(secret(&org, "old", false, entry(&org, Some(&own), None, true))), old(false));
+        assert_eq!(read(secret(&org, "old", true, Value::Null)), old(true));
+        assert_eq!(read(secret(&org, "old", true, entry(&org, Some(&own), None, false))), old(true));
+
+        // Neither the password nor the key can be decrypted
+        for (field, broken) in [("password", "2.x"), ("key", "2.x"), ("key", &encrypt("short", &org.key).unwrap())] {
+            let mut broken_entry = entry(&org, Some(&own), Some("new"), false);
+            broken_entry[field] = broken.into();
+            assert_eq!(read(secret(&org, "old", true, broken_entry)), old(true), "{field} {broken}");
+        }
+        let mut not_a_string = entry(&org, None, Some("new"), false);
+        not_a_string["key"] = 1.into();
+        assert_eq!(read(secret(&org, "old", true, not_a_string)), old(true));
+    }
+
+    #[test]
+    fn a_new_value_goes_to_the_vault_entry_with_its_key() {
+        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
+        for key in [Some(&own), None] {
+            let answer = json!({ "vaultEntryChanged": true, "connected": true });
+            let (client, server) = ok(&[secret(&org, "old", false, entry(&org, key, None, true)), answer]);
+            assert_eq!(edit_secret(&client, &org, &id, None, Some("new"), None).unwrap(), Vault::Changed);
+            let requests = server.join().unwrap();
+            assert_eq!(requests[0].0, format!("get /api/secrets/{id} http/1.1"));
+            assert_eq!(requests[1].0, format!("put /api/secrets/{id} http/1.1"));
+            let body = &requests[1].1;
+            assert_eq!(body["vaultPassword"]["lastKnownRevisionDate"], "2026-12-31T01:02:03.000004Z");
+            let sent = |value: &Value, key| decrypt(value.as_str().unwrap(), key).unwrap();
+            assert_eq!(sent(&body["value"], &org.key), "new");
+            assert_eq!(sent(&body["vaultPassword"]["password"], key.unwrap_or(&org.key)), "new");
+        }
+    }
+
+    #[test]
+    fn the_vault_entry_is_left_alone_without_permission_or_key() {
+        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
+        let mut broken = entry(&org, Some(&own), None, true);
+        broken["key"] = encrypt("not a key", &new_key()).unwrap().into();
+        for entry in [entry(&org, Some(&own), None, false), Value::Null, broken] {
+            let answer = json!({ "vaultEntryChanged": false, "connected": true });
+            let (client, server) = ok(&[secret(&org, "old", false, entry), answer]);
+            assert_eq!(edit_secret(&client, &org, &id, None, Some("new"), None).unwrap(), Vault::NotChanged);
+            assert_eq!(server.join().unwrap()[1].1.get("vaultPassword"), None);
+        }
+        // Not a password: nothing from an empty pipe, or several lines
+        for value in ["", "\n", "one\ntwo", "one\r"] {
+            let answer = json!({ "vaultEntryChanged": false, "connected": true });
+            let (client, server) = ok(&[secret(&org, "old", false, entry(&org, Some(&own), None, true)), answer]);
+            assert_eq!(edit_secret(&client, &org, &id, None, Some(value), None).unwrap(), Vault::NotChanged);
+            let body = &server.join().unwrap()[1].1;
+            assert_eq!(decrypt(body["value"].as_str().unwrap(), &org.key).unwrap(), value);
+            assert_eq!(body.get("vaultPassword"), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_rollback_sends_the_value_of_that_version_to_the_vault_entry() {
+        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
+        let (version, other) = (Uuid::from_u128(2), Uuid::from_u128(3));
+        let version_json = |id: Uuid, value: &str| json!({ "id": id, "value": encrypt(value, &org.key).unwrap(), "versionDate": "2026-12-31T00:00:00Z" });
+        let versions = json!({ "data": [version_json(other, "other"), version_json(version, "wanted")] });
+        let answer = json!({ "vaultEntryChanged": true, "connected": true });
+        let (client, server) = ok(&[secret(&org, "old", false, entry(&org, Some(&own), None, true)), versions, answer]);
+        assert_eq!(restore_version(&client, &org, &id, &version).unwrap(), Vault::Changed);
+        let requests = server.join().unwrap();
+        assert_eq!(requests[2].0, format!("put /api/secrets/{id}/versions/restore http/1.1"));
+        assert_eq!(requests[2].1["versionId"], version.to_string());
+        let password = requests[2].1["vaultPassword"]["password"].as_str().unwrap();
+        assert_eq!(decrypt(password, &own).unwrap(), "wanted");
+
+        // Without the switch, the versions aren't needed
+        let (client, server) = ok(&[secret(&org, "old", false, Value::Null), json!({ "connected": true })]);
+        assert_eq!(restore_version(&client, &org, &id, &version).unwrap(), Vault::NotChanged);
+        assert_eq!(server.join().unwrap()[1].1, json!({ "versionId": version }));
+    }
+
+    fn org() -> Org {
+        Org {
+            id: "org".to_owned(),
+            name: String::new(),
+            key: SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::Aes256CbcHmac),
+        }
+    }
+
+    #[test]
+    fn redirects_are_not_followed() {
+        // Following it would fail in another way, since the server doesn't answer again
+        let (client, server) = answer("302 Found", "Location: /other\r\n", &Value::Null);
+        assert_eq!(client.get("/x").unwrap_err().to_string(), "/x: 302 no message");
+        assert_eq!(server.join().unwrap().0, "get /x http/1.1");
+    }
+
+    #[test]
+    fn only_a_two_factor_challenge_asks_for_a_code() {
+        let mut answer = json!({
+            "error": "invalid_grant",
+            "error_description": "Two factor required.",
+            "TwoFactorProviders": ["1", "0"],
+            "TwoFactorProviders2": { "1": { "Email": "a***@example.com" }, "0": null },
+        });
+        let status = StatusCode::BAD_REQUEST;
+        assert_eq!(two_factor_providers(status, &answer).unwrap(), [json!("1"), json!("0")]);
+        assert!(two_factor_providers(StatusCode::OK, &answer).is_none());
+        assert!(two_factor_providers(status, &json!({ "error": "invalid_grant" })).is_none());
+        for invalid in [Value::Null, json!([]), json!([0]), json!("0")] {
+            answer["TwoFactorProviders"] = invalid;
+            assert!(two_factor_providers(status, &answer).is_none());
+        }
+    }
+
+    #[test]
+    fn the_authenticator_app_comes_before_email() {
+        assert_eq!(choose_provider(&[json!("1"), json!("7"), json!("0")]).unwrap(), AUTHENTICATOR);
+        assert_eq!(choose_provider(&[json!("3"), json!("1")]).unwrap(), EMAIL);
+        let error = choose_provider(&[json!("7"), json!("2"), json!("3"), json!("unexpected")]).unwrap_err();
+        let expected = "not supported yet: security key (WebAuthn), Duo, YubiKey, unknown method";
+        assert!(error.to_string().ends_with(expected), "{error}");
+    }
+
+    #[test]
+    fn a_rate_limit_is_not_a_wrong_password() {
+        // Also from a proxy, which doesn't answer with JSON
+        for body in [json!({ "message": "Too many login requests" }), json!("not an object")] {
+            let (mut client, server) = answer("429 Too Many Requests", "", &body);
+            let error = client.login(&[("password", "hash")]).unwrap_err().to_string();
+            server.join().unwrap();
+            assert_eq!(error, "/identity/connect/token: 429 Too many logins, wait a minute and try again");
+            assert!(client.bearer.is_none());
+        }
+    }
+
+    #[test]
+    fn a_login_error_has_the_reason_but_no_secret() {
+        let form = [("username", "a@example.com"), ("password", "hash="), ("two_factor_token", "123456")];
+        let error = |message: &str| login_error(StatusCode::BAD_REQUEST, &json!({ "message": message }), &form);
+        assert_eq!(error("Invalid TOTP code! Server time: 2026-12-31"), "Invalid TOTP code! Server time: 2026-12-31");
+        assert_eq!(error("No account a@example.com"), "No account a@example.com");
+        for echo in ["Wrong: hash=", "Wrong code 123456"] {
+            assert_eq!(error(echo), "The login was refused");
+        }
+    }
+
+    #[test]
+    fn a_missing_value_is_an_error_but_an_empty_one_is_not() {
+        let (org, id) = (org(), Uuid::from_u128(1));
+        let mut secret = json!({ "id": id, "key": encrypt("NAME", &org.key).unwrap() });
+        for missing in [None, Some(Value::Null)] {
+            if let Some(null) = missing {
+                secret["value"] = null;
+            }
+            let (client, server) = answer("200 OK", "", &secret);
+            assert!(get_value(&client, &org, &id).unwrap_err().to_string().ends_with("has no value"));
+            server.join().unwrap();
+        }
+        secret["value"] = encrypt("", &org.key).unwrap().into();
+        let (client, server) = answer("200 OK", "", &secret);
+        assert_eq!(get_value(&client, &org, &id).unwrap(), (String::new(), false));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_edit_only_sends_what_changes() {
+        let (org, id) = (org(), Uuid::from_u128(1));
+        let revision = "2026-12-31T01:02:03.000004Z";
+        // An old server has none of the fields about vault entries
+        let sent = |name: Option<&str>, value: Option<&str>, revision: Option<&str>| {
+            // Only a new value needs the secret first. The test server fails with any other number of requests
+            let (client, server) = ok(&vec![
+                json!({});
+                if value.is_some() {
+                    2
+                } else {
+                    1
+                }
+            ]);
+            let revision = revision.map(|date| date.parse().unwrap());
+            assert_eq!(edit_secret(&client, &org, &id, name, value, revision).unwrap(), Vault::NotConnected);
+            let (line, body) = server.join().unwrap().pop().unwrap();
+            assert_eq!(line, format!("put /api/secrets/{id} http/1.1"));
+            body
+        };
+        let decrypted = |value: &Value| decrypt(value.as_str().unwrap(), &org.key).unwrap();
+
+        let body = sent(Some("NEW"), None, None);
+        assert_eq!(decrypted(&body["key"]), "NEW");
+        assert_eq!(body, json!({ "key": body["key"] }));
+        let body = sent(None, Some("new"), Some(revision));
+        assert_eq!(decrypted(&body["value"]), "new");
+        let expected = json!({ "value": body["value"], "lastKnownRevisionDate": revision });
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn an_unreadable_secret_does_not_break_the_list() {
+        let (key, other) = (org().key, org().key);
+        let (mine, theirs) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let secret = |id: &str, project: &Uuid, key: &SymmetricCryptoKey| json!({ "id": id, "key": encrypt(id, key).unwrap(), "projects": [{ "id": project }] });
+        let list = json!({ "secrets": [
+            secret("good", &mine, &key),
+            secret("wrong key", &mine, &other),
+            json!({ "id": "garbage", "key": "2.x", "projects": [{ "id": mine }] }),
+            secret("elsewhere", &theirs, &other),
+        ] });
+        let names = |list: &SecretList| list.secrets.iter().map(|secret| secret.name.clone()).collect::<Vec<_>>();
+
+        let all = SecretList::from_json(&list, &key, None).unwrap();
+        assert_eq!(names(&all), ["good"]);
+        assert_eq!(all.unreadable, ["wrong key", "garbage", "elsewhere"]);
+        let filtered = SecretList::from_json(&list, &key, Some(&mine)).unwrap();
+        assert_eq!(names(&filtered), ["good"]);
+        assert_eq!(filtered.unreadable, ["wrong key", "garbage"]);
+    }
+}

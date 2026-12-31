@@ -1,0 +1,570 @@
+use std::{
+    io::{IsTerminal, Write},
+    process::ExitCode,
+};
+
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, TimeDelta, Utc};
+use clap::{Args, Parser, Subcommand};
+use serde_json::Value;
+use uuid::Uuid;
+use vwsm::{
+    api::{
+        MAX_EVENTS, MachineSession, SecretList, UserSession, Vault, create_secret, delete_secret, edit_secret,
+        get_value, list_projects, list_secrets, list_versions, restore_version,
+    },
+    names::{printable, select},
+    token::AccessToken,
+    value,
+};
+
+/// Secrets Manager for this Vaultwarden fork (proof of concept).
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Address of the server
+    #[arg(long, env = "VWSM_SERVER")]
+    server: String,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Work with secrets as a machine or AI agent, with the access token in VWSM_ACCESS_TOKEN
+    #[command(subcommand)]
+    Secret(SecretCommand),
+    /// List the projects this machine has access to
+    Projects,
+    /// Run a command with secrets as environment variables, so that nothing has to print them
+    ///
+    /// The command and everything it starts can read them. This isn't a sandbox: a program of the same user can also
+    /// read the environment of vwsm itself, with the access token in it.
+    Run {
+        /// Name of a secret to pass on, as a variable with that name. Can be used more than once
+        #[arg(long = "env", value_name = "NAME", required_unless_present = "all")]
+        names: Vec<String>,
+        /// Pass on every secret this machine can read. Less safe than --env: whoever can write a secret then also
+        /// chooses the name of a variable, and some variables make a command run other code. The known ones are
+        /// refused, but no such list is complete
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+        /// Only look at the secrets of this project
+        #[arg(long)]
+        project: Option<Uuid>,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Manage projects, machine accounts and tokens, with the master password
+    Admin(AdminArgs),
+}
+
+#[derive(Subcommand)]
+enum SecretCommand {
+    /// List the ids, the dates of the last change and the names, without the values
+    List,
+    /// Print the value. An AI agent should use `run` instead, or the value ends up in its context
+    Get {
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<Uuid>,
+        /// Print one JSON object with the value of each id. Needed for more than one id
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a secret, with the value from stdin or a prompt, and print its id
+    Create {
+        project: Uuid,
+        name: String,
+        /// Use a random value, which isn't printed
+        #[arg(long)]
+        generate: bool,
+        /// Keep a line break at the end of the value from stdin
+        #[arg(long, conflicts_with = "generate")]
+        exact: bool,
+    },
+    /// Change the name or the value of a secret. The server keeps the last old values, see `versions` and `rollback`
+    Edit {
+        id: Uuid,
+        #[arg(long)]
+        name: Option<String>,
+        /// Read a new value from stdin or a prompt
+        #[arg(long)]
+        value: bool,
+        /// Use a new random value, which isn't printed
+        #[arg(long, conflicts_with = "value")]
+        generate: bool,
+        /// Keep a line break at the end of the value from stdin
+        #[arg(long, requires = "value")]
+        exact: bool,
+        /// Only if nobody changed the secret since this date, which `list` shows
+        #[arg(long, value_name = "DATE")]
+        if_revision: Option<DateTime<Utc>>,
+    },
+    /// List the old values the server kept: id, date and editor, but not the values
+    Versions {
+        id: Uuid,
+    },
+    /// Make an old value the current one again
+    Rollback {
+        id: Uuid,
+        version: Uuid,
+    },
+    /// Move a secret to the trash. Only an Owner or Admin can restore it
+    Delete {
+        id: Uuid,
+    },
+}
+
+#[derive(Args)]
+struct AdminArgs {
+    /// Email address of an Owner or Admin. The password comes from VWSM_PASSWORD or a prompt, and the code of a
+    /// two-factor login from VWSM_TOTP or a prompt
+    #[arg(long, env = "VWSM_EMAIL")]
+    email: String,
+    #[command(subcommand)]
+    command: AdminCommand,
+}
+
+#[derive(Subcommand)]
+enum AdminCommand {
+    /// List your organizations
+    Orgs,
+    /// Create a project and print its id
+    CreateProject {
+        org: Uuid,
+        name: String,
+    },
+    /// List the projects
+    ListProjects {
+        org: Uuid,
+    },
+    /// Rename a project
+    RenameProject {
+        org: Uuid,
+        project: Uuid,
+        name: String,
+    },
+    /// Delete a project. Its secrets stay, but no machine account reaches them any more
+    DeleteProject {
+        project: Uuid,
+    },
+    /// Create a secret, with the value from stdin or a prompt, and print its id
+    CreateSecret {
+        org: Uuid,
+        project: Uuid,
+        name: String,
+        /// Keep a line break at the end of the value from stdin
+        #[arg(long)]
+        exact: bool,
+    },
+    /// Create a machine account with access to a project and print its id
+    CreateMachine {
+        org: Uuid,
+        project: Uuid,
+        name: String,
+        /// Allow writing too
+        #[arg(long)]
+        write: bool,
+    },
+    /// List the machine accounts
+    ListMachines {
+        org: Uuid,
+    },
+    /// Rename a machine account
+    RenameMachine {
+        org: Uuid,
+        machine: Uuid,
+        name: String,
+    },
+    /// Delete a machine account and all of its access tokens, which works at once
+    DeleteMachine {
+        machine: Uuid,
+    },
+    /// Create an access token and print it. It can't be shown again
+    CreateToken {
+        org: Uuid,
+        machine: Uuid,
+        name: String,
+        /// The token stops working after this many days. Without it, it never expires
+        #[arg(long, value_name = "DAYS", value_parser = clap::value_parser!(u32).range(1..=3650))]
+        expires_days: Option<u32>,
+    },
+    /// List the access tokens of a machine account: id, expiry and name
+    ListTokens {
+        org: Uuid,
+        machine: Uuid,
+    },
+    /// List the secrets in the trash
+    Trash {
+        org: Uuid,
+    },
+    /// Restore a secret from the trash
+    Restore {
+        org: Uuid,
+        secret: Uuid,
+    },
+    /// Delete everything in the trash for good, after showing it and asking
+    EmptyTrash {
+        org: Uuid,
+        /// Don't ask. Needed without a terminal
+        #[arg(long)]
+        yes: bool,
+    },
+    /// List who read or changed what, newest first
+    Events {
+        org: Uuid,
+        /// How many days to look back
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=3650))]
+        days: u32,
+    },
+    /// Revoke an access token, which works at once
+    RevokeToken {
+        machine: Uuid,
+        token: Uuid,
+    },
+}
+
+fn main() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Admin(args) => admin(&cli.server, &args)?,
+        Command::Secret(SecretCommand::Get {
+            ids,
+            json: false,
+        }) if ids.len() > 1 => bail!("Use --json for more than one secret"),
+        Command::Secret(command) => secret(&login_machine(&cli.server)?, command)?,
+        Command::Projects => {
+            let session = login_machine(&cli.server)?;
+            for (id, name, write) in list_projects(&session.client, &session.org)? {
+                let access = if write {
+                    "write"
+                } else {
+                    "read "
+                };
+                println!("{id}  {access}  {}", printable(&name));
+            }
+        }
+        Command::Run {
+            names,
+            all,
+            project,
+            command,
+        } => {
+            let names = (!all).then_some(names.as_slice());
+            return run(&login_machine(&cli.server)?, names, project, &command);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn login_machine(server: &str) -> Result<MachineSession> {
+    // Only from the environment: arguments are visible to every process
+    let token = std::env::var("VWSM_ACCESS_TOKEN").context("VWSM_ACCESS_TOKEN is not set")?;
+    MachineSession::login(server, &token.parse::<AccessToken>()?)
+}
+
+fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
+    let (client, org) = (&session.client, &session.org);
+    match command {
+        SecretCommand::List => {
+            print_secrets(&list_secrets(client, org, None)?);
+        }
+        SecretCommand::Get {
+            ids,
+            json,
+        } => {
+            // All of them before the first one is printed
+            let values: Vec<_> = ids.iter().map(|id| value_of(session, id)).collect::<Result<_>>()?;
+            if json {
+                let values = ids.iter().map(Uuid::to_string).zip(values.into_iter().map(Value::String));
+                println!("{}", Value::Object(values.collect()));
+            } else {
+                println!("{}", values.concat());
+            }
+        }
+        SecretCommand::Create {
+            project,
+            name,
+            generate,
+            exact,
+        } => {
+            let value = if generate {
+                random_value()
+            } else {
+                read_value(exact)?
+            };
+            println!("{}", create_secret(client, org, Some(&project.to_string()), &name, &value)?);
+        }
+        SecretCommand::Edit {
+            id,
+            name,
+            value,
+            generate,
+            exact,
+            if_revision,
+        } => {
+            let value = match (value, generate) {
+                (_, true) => Some(random_value()),
+                (true, _) => Some(read_value(exact)?),
+                _ => None,
+            };
+            if name.is_none() && value.is_none() {
+                bail!("Nothing to change: use --name, --value or --generate")
+            }
+            print_vault(&edit_secret(client, org, &id, name.as_deref(), value.as_deref(), if_revision)?);
+        }
+        SecretCommand::Versions {
+            id,
+        } => {
+            for version in list_versions(client, org, &id)? {
+                println!("{}  {}  {}", version.id, version.date, version.editor.as_deref().unwrap_or("unknown editor"));
+            }
+        }
+        SecretCommand::Rollback {
+            id,
+            version,
+        } => print_vault(&restore_version(client, org, &id, &version)?),
+        SecretCommand::Delete {
+            id,
+        } => delete_secret(client, &id)?,
+    }
+    Ok(())
+}
+
+/// The Ansible plugin reads this warning.
+fn value_of(session: &MachineSession, id: &Uuid) -> Result<String> {
+    let (value, outdated) = get_value(&session.client, &session.org, id)?;
+    if outdated {
+        eprintln!(
+            "Warning: the secret {id} may be outdated. Its vault entry was changed, open the web vault to update it."
+        );
+    }
+    Ok(value)
+}
+
+fn print_vault(vault: &Vault) {
+    match vault {
+        Vault::NotConnected => {}
+        Vault::Changed => eprintln!("The vault entry was changed too."),
+        Vault::NotChanged => eprintln!("The vault entry was not changed. Open the web vault to choose."),
+    }
+}
+
+fn print_secrets(list: &SecretList) {
+    for secret in &list.secrets {
+        println!(
+            "{}  {}  {}",
+            secret.id,
+            secret.revision.as_deref().unwrap_or("unknown date"),
+            printable(&secret.name)
+        );
+    }
+    warn_unreadable(list);
+}
+
+fn warn_unreadable(list: &SecretList) {
+    for id in &list.unreadable {
+        eprintln!("Warning: skipped the secret {id}, it can't be decrypted");
+    }
+}
+
+/// With these secrets, or with all of them for `None`. Nothing starts unless every one of them is there.
+fn run(
+    session: &MachineSession,
+    names: Option<&[String]>,
+    project: Option<Uuid>,
+    command: &[String],
+) -> Result<ExitCode> {
+    let list = list_secrets(&session.client, &session.org, project.as_ref())?;
+    warn_unreadable(&list);
+
+    let mut child = std::process::Command::new(&command[0]);
+    child.args(&command[1..]);
+    for own in ["VWSM_ACCESS_TOKEN", "VWSM_PASSWORD", "VWSM_EMAIL", "VWSM_TOTP"] {
+        child.env_remove(own);
+    }
+    for secret in select(&list, names)? {
+        if std::env::var_os(&secret.name).is_some() {
+            bail!("The environment variable {} is already set", secret.name)
+        }
+        let id: Uuid = secret.id.parse()?;
+        child.env(&secret.name, value_of(session, &id)?);
+    }
+    let status = child.status().with_context(|| format!("Can't run {}", command[0]))?;
+    Ok(status.code().and_then(|code| u8::try_from(code).ok()).map_or(ExitCode::FAILURE, ExitCode::from))
+}
+
+/// About 238 bits.
+fn random_value() -> String {
+    bitwarden_crypto::generate_random_alphanumeric(40)
+}
+
+fn admin(server: &str, args: &AdminArgs) -> Result<()> {
+    let password = match std::env::var("VWSM_PASSWORD") {
+        Ok(password) => password,
+        Err(_) => rpassword::prompt_password("Master password: ")?,
+    };
+    let session = UserSession::login(server, &args.email, &password)?;
+    match &args.command {
+        AdminCommand::Orgs => {
+            for org in &session.orgs {
+                println!("{}  {}", org.id, printable(&org.name));
+            }
+        }
+        AdminCommand::CreateProject {
+            org,
+            name,
+        } => {
+            println!("{}", session.create_project(session.org(&org.to_string())?, name)?);
+        }
+        AdminCommand::ListProjects {
+            org,
+        } => {
+            for (id, name, _) in list_projects(&session.client, session.org(&org.to_string())?)? {
+                println!("{id}  {}", printable(&name));
+            }
+        }
+        AdminCommand::RenameProject {
+            org,
+            project,
+            name,
+        } => session.rename_project(session.org(&org.to_string())?, &project.to_string(), name)?,
+        AdminCommand::DeleteProject {
+            project,
+        } => session.delete_project(&project.to_string())?,
+        AdminCommand::CreateSecret {
+            org,
+            project,
+            name,
+            exact,
+        } => {
+            let org = session.org(&org.to_string())?;
+            let value = read_value(*exact)?;
+            println!("{}", create_secret(&session.client, org, Some(&project.to_string()), name, &value)?);
+        }
+        AdminCommand::CreateMachine {
+            org,
+            project,
+            name,
+            write,
+        } => {
+            let org = session.org(&org.to_string())?;
+            println!("{}", session.create_machine(org, name, &[(&project.to_string(), *write)])?);
+        }
+        AdminCommand::ListMachines {
+            org,
+        } => {
+            for (id, name) in session.list_machines(session.org(&org.to_string())?)? {
+                println!("{id}  {}", printable(&name));
+            }
+        }
+        AdminCommand::RenameMachine {
+            org,
+            machine,
+            name,
+        } => session.rename_machine(session.org(&org.to_string())?, &machine.to_string(), name)?,
+        AdminCommand::DeleteMachine {
+            machine,
+        } => session.delete_machine(&machine.to_string())?,
+        AdminCommand::CreateToken {
+            org,
+            machine,
+            name,
+            expires_days,
+        } => {
+            let expires_at = expires_days.map(|days| Utc::now() + TimeDelta::days(days.into()));
+            let org = session.org(&org.to_string())?;
+            println!("{}", session.create_token(org, &machine.to_string(), name, expires_at)?);
+        }
+        AdminCommand::ListTokens {
+            org,
+            machine,
+        } => {
+            for token in session.list_tokens(session.org(&org.to_string())?, &machine.to_string())? {
+                let expires_at = token.expires_at.as_deref().unwrap_or("never expires");
+                println!("{}  {expires_at}  {}", token.id, printable(&token.name));
+            }
+        }
+        AdminCommand::Trash {
+            org,
+        } => {
+            print_secrets(&session.trash(session.org(&org.to_string())?)?);
+        }
+        AdminCommand::Restore {
+            org,
+            secret,
+        } => {
+            session.restore(session.org(&org.to_string())?, &secret.to_string())?;
+        }
+        AdminCommand::EmptyTrash {
+            org,
+            yes,
+        } => empty_trash(&session, &org.to_string(), *yes)?,
+        AdminCommand::Events {
+            org,
+            days,
+        } => {
+            let now = Utc::now();
+            // A minute more, in case the clock of the server is ahead
+            let end = now + TimeDelta::minutes(1);
+            let start = now - TimeDelta::days((*days).into());
+            let events = session.events(session.org(&org.to_string())?, start, end)?;
+            if events.is_empty() {
+                eprintln!("No events. The server may have them turned off.");
+            }
+            if events.len() >= MAX_EVENTS {
+                eprintln!("The server only returns the newest {MAX_EVENTS} events, there may be older ones.");
+            }
+            for event in events {
+                let ids: Vec<String> = event.ids.iter().map(|(field, id)| format!("{field}={id}")).collect();
+                println!("{}  {} {}  {}", event.date, event.kind, event.description(), ids.join(" "));
+            }
+        }
+        AdminCommand::RevokeToken {
+            machine,
+            token,
+        } => {
+            session.revoke_token(&machine.to_string(), &token.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn empty_trash(session: &UserSession, org: &str, yes: bool) -> Result<()> {
+    let org = session.org(org)?;
+    let trash = session.trash(org)?;
+    if trash.secrets.is_empty() && trash.unreadable.is_empty() {
+        eprintln!("The trash is empty.");
+        return Ok(());
+    }
+    eprintln!("This deletes {} secrets for good:", trash.secrets.len() + trash.unreadable.len());
+    for secret in &trash.secrets {
+        eprintln!("{}  {}", secret.id, printable(&secret.name));
+    }
+    for id in &trash.unreadable {
+        eprintln!("{id}  (can't be decrypted)");
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("Nothing was deleted: without a terminal, use --yes")
+        }
+        eprint!("Type \"yes\" to delete them: ");
+        std::io::stderr().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if answer.trim() != "yes" {
+            bail!("Nothing was deleted")
+        }
+    }
+    // Exactly what was shown, not what got into the trash since then
+    session.empty_trash(org, &trash)
+}
+
+fn read_value(exact: bool) -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        return value::read(std::io::stdin().lock(), exact);
+    }
+    let value = rpassword::prompt_password("Value: ")?;
+    value::check_len(value.len())?;
+    Ok(value)
+}

@@ -1,0 +1,1204 @@
+//! Runs against a real server: `VWSM_TEST_SERVER=http://127.0.0.1:8000 cargo test --test e2e -- --ignored`. It creates
+//! accounts, so only use a throwaway server. The server needs these settings, and no SMTP:
+//!
+//! ```text
+//! SIGNUPS_ALLOWED=true
+//! ORG_EVENTS_ENABLED=true
+//! LOGIN_RATELIMIT_MAX_BURST=1000
+//! LOGIN_RATELIMIT_SECONDS=1
+//! UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000
+//! UNAUTHENTICATED_RATELIMIT_SECONDS=1
+//! ```
+//!
+//! The tests log in more often than the default limits allow. Without SMTP, the server answers the verification token at
+//! sign-up, and an invited member doesn't have to accept by mail.
+//!
+//! With `VWSM_TEST_FOREIGN_ORG`, the id of an organization which is already on the server, it also checks that the new
+//! accounts can't reach that one.
+
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::{Barrier, LazyLock},
+};
+
+use anyhow::Result;
+#[allow(deprecated)]
+use bitwarden_crypto::{
+    BitwardenLegacyKeyBytes, HashPurpose, Kdf, KeyEncryptable, MasterKey, PublicKey, SpkiPublicKeyBytes,
+    SymmetricCryptoKey, SymmetricKeyAlgorithm, UnsignedSharedKey,
+};
+use chrono::{SecondsFormat, TimeDelta, Utc};
+use hmac::{Hmac, KeyInit, Mac};
+use serde_json::{Value, json};
+use sha1::Sha1;
+use uuid::Uuid;
+use vwsm::{
+    api::{
+        Client, MachineSession, Org, SecretList, UserSession, create_secret, decrypt, delete_secret, edit_secret,
+        encrypt, get_secret, list_projects, list_secrets, list_versions, restore_version,
+    },
+    token::AccessToken,
+};
+
+const PASSWORD: &str = "correct horse battery staple";
+
+/// Where the device id is stored, for the logins in this process and in the commands it starts: not in the real
+/// `~/.config`.
+static CONFIG: LazyLock<PathBuf> = LazyLock::new(|| {
+    let config = Path::new(env!("CARGO_TARGET_TMPDIR")).join("config");
+    // SAFETY: every test starts with `sign_up`, which asks for the server first. So the other tests wait here, and
+    // nothing in this process has used the environment outside of the standard library yet, which has a lock for it.
+    unsafe { std::env::set_var("XDG_CONFIG_HOME", &config) };
+    config
+});
+
+fn server() -> String {
+    LazyLock::force(&CONFIG);
+    std::env::var("VWSM_TEST_SERVER").expect("VWSM_TEST_SERVER is not set")
+}
+
+/// Signs up a new user with an organization, like the web vault does.
+fn sign_up(name: &str) -> (String, UserSession) {
+    let email = format!("{name}-{}@example.com", Uuid::new_v4());
+    let client = Client::new(&server()).unwrap();
+    let body = json!({ "email": email, "name": name, "receiveMarketingEmails": false });
+    let token = client.post("/identity/accounts/register/send-verification-email", &body).unwrap();
+
+    let kdf = Kdf::default_pbkdf2();
+    let Kdf::PBKDF2 {
+        iterations,
+    } = kdf
+    else {
+        unreachable!()
+    };
+    let master_key = MasterKey::derive(PASSWORD, &email, &kdf).unwrap();
+    let (user_key, protected_key) = master_key.make_user_key().unwrap();
+    let keys = user_key.make_key_pair().unwrap();
+    let hash = master_key.derive_master_key_hash(PASSWORD.as_bytes(), HashPurpose::ServerAuthorization);
+    let body = json!({
+        "email": email,
+        "emailVerificationToken": token.as_str().expect("No verification token, is mail off?"),
+        "masterPasswordHash": hash.to_string(),
+        "userSymmetricKey": protected_key.to_string(),
+        "userAsymmetricKeys": {
+            "publicKey": keys.public.to_string(),
+            "encryptedPrivateKey": keys.private.to_string(),
+        },
+        "kdf": 0,
+        "kdfIterations": iterations.get(),
+    });
+    client.post("/identity/accounts/register/finish", &body).unwrap();
+
+    let session = UserSession::login(&server(), &email, PASSWORD).unwrap();
+    let org_key = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac);
+    let public_key = PublicKey::from_der(&SpkiPublicKeyBytes::from(keys.public.as_bytes())).unwrap();
+    #[allow(deprecated)]
+    let wrapped = UnsignedSharedKey::encapsulate_key_unsigned(&org_key, &public_key).unwrap();
+    let body = json!({
+        "name": name,
+        "billingEmail": email,
+        "collectionName": "Default".encrypt_with_key(&org_key).unwrap().to_string(),
+        "key": wrapped.to_string(),
+        "planType": 0,
+    });
+    session.client.post("/api/organizations", &body).unwrap();
+    // Again, since the organization key is loaded at login
+    (email.clone(), UserSession::login(&server(), &email, PASSWORD).unwrap())
+}
+
+#[track_caller]
+fn assert_status<T>(result: Result<T>, status: &str) {
+    let error = result.err().expect("This should have been refused").to_string();
+    assert!(error.contains(&format!(": {status} ")), "Expected {status}: {error}");
+}
+
+fn vwsm(token: &AccessToken, args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_vwsm"))
+        .args(args)
+        .env("VWSM_SERVER", server())
+        .env("VWSM_ACCESS_TOKEN", token.to_string())
+        // Not needed here, but `run` must not pass them on
+        .env("VWSM_EMAIL", "admin@example.com")
+        .env("VWSM_PASSWORD", PASSWORD)
+        .env("VWSM_TOTP", "123456")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// As an Owner or Admin. The password isn't an argument, like a person would do it.
+fn vwsm_admin(email: &str, args: &[&str]) -> Output {
+    vwsm_admin_with_code(email, None, args)
+}
+
+fn vwsm_admin_with_code(email: &str, code: Option<&str>, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_vwsm"))
+        .arg("admin")
+        .args(args)
+        .env("VWSM_SERVER", server())
+        .env("VWSM_EMAIL", email)
+        .env("VWSM_PASSWORD", PASSWORD)
+        .env_remove("VWSM_TOTP")
+        .envs(code.map(|code| ("VWSM_TOTP", code)))
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// What an authenticator app shows in that step of 30 seconds, see RFC 6238.
+fn totp(key: &[u8], step: i64) -> String {
+    let mut mac = Hmac::<Sha1>::new_from_slice(key).unwrap();
+    mac.update(&step.to_be_bytes());
+    let hash = mac.finalize().into_bytes();
+    let offset = usize::from(hash[19] & 15);
+    let number = u32::from_be_bytes(hash[offset..offset + 4].try_into().unwrap()) & 0x7fff_ffff;
+    format!("{:06}", number % 1_000_000)
+}
+
+/// The bulk endpoints answer 200, with an error for each id.
+#[track_caller]
+fn assert_access_denied<T>(result: Result<T>, id: impl std::fmt::Display) {
+    let error = result.err().expect("This should have been refused").to_string();
+    assert_eq!(error, format!("{id}: access denied"));
+}
+
+/// Because of the token itself, not because of the rate limit or anything else.
+#[track_caller]
+fn assert_token_refused(token: &AccessToken) {
+    let error = MachineSession::login(&server(), token).err().expect("This should have been refused").to_string();
+    assert_eq!(error, "/identity/connect/token: 400 Invalid access token");
+}
+
+/// Everything a refused call could have changed: name, value, note, project and the number of versions.
+fn state(admin: &UserSession, org: &Org, id: &Uuid) -> (String, Option<String>, Option<String>, Option<String>, usize) {
+    let secret = get_secret(&admin.client, org, id).unwrap();
+    let versions = list_versions(&admin.client, org, id).unwrap().len();
+    (secret.name, secret.value, secret.note, secret.project, versions)
+}
+
+/// With everything in the body, unlike [`edit_secret`], and with other projects as the target.
+#[track_caller]
+fn assert_put_refused(client: &Client, key: &SymmetricCryptoKey, secret: &Uuid, targets: &[Option<&str>]) {
+    let sealed = encrypt("overwritten", key).unwrap();
+    for target in targets {
+        let projects: Vec<&str> = target.iter().copied().collect();
+        let body = json!({
+            "key": sealed, "value": sealed, "note": sealed, "projectIds": projects,
+        });
+        assert_status(client.put(&format!("/api/secrets/{secret}"), &body), "404");
+    }
+}
+
+#[track_caller]
+fn stdout(output: &Output) -> String {
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn id(text: &str) -> Uuid {
+    text.trim().parse().unwrap()
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn machines_and_agents() {
+    let (_, admin) = sign_up("alice");
+    let (_, stranger) = sign_up("mallory");
+    let (org, foreign) = (&admin.orgs[0], &stranger.orgs[0]);
+
+    let infra = admin.create_project(org, "infra").unwrap();
+    let private = admin.create_project(org, "private").unwrap();
+    let value = "PLAINTEXT-MARKER-ä€ with spaces";
+    let secret = id(&create_secret(&admin.client, org, Some(&infra), "DB_PASSWORD", value).unwrap());
+    let hidden = id(&create_secret(&admin.client, org, Some(&private), "HIDDEN", "PLAINTEXT-MARKER-2").unwrap());
+    let unassigned = id(&create_secret(&admin.client, org, None, "UNASSIGNED", "PLAINTEXT-MARKER-3").unwrap());
+
+    let reader_id = admin.create_machine(org, "reader", &[]).unwrap();
+    admin.set_grants(&reader_id, &[(&infra, false)]).unwrap();
+    let reader_token = admin.create_token(org, &reader_id, "ci", None).unwrap();
+    let agent_id = admin.create_machine(org, "agent", &[(&infra, true)]).unwrap();
+    let agent_token = admin.create_token(org, &agent_id, "claude", None).unwrap();
+
+    // To check that a refused call really changed nothing
+    let states = || [secret, hidden, unassigned].map(|id| state(&admin, org, &id));
+    let before = states();
+
+    // The read-only machine reads its project, and nothing else
+    let reader = MachineSession::login(&server(), &reader_token).unwrap();
+    assert_eq!(reader.org.id, org.id);
+    assert_eq!(get_secret(&reader.client, &reader.org, &secret).unwrap().value.unwrap(), value);
+    let visible = |session: &MachineSession| -> Vec<String> {
+        list_secrets(&session.client, &session.org, None).unwrap().secrets.into_iter().map(|s| s.name).collect()
+    };
+    assert_eq!(visible(&reader), ["DB_PASSWORD"]);
+    let projects = list_projects(&reader.client, &reader.org).unwrap();
+    assert_eq!(projects, [(infra.clone(), "infra".to_owned(), false)]);
+    assert_status(get_secret(&reader.client, &reader.org, &hidden), "404");
+    assert_status(get_secret(&reader.client, &reader.org, &unassigned), "404");
+    assert_status(reader.client.get(&format!("/api/projects/{private}/secrets")), "404");
+    assert_status(create_secret(&reader.client, &reader.org, Some(&infra), "X", "x"), "404");
+    for any in [&secret, &hidden, &unassigned] {
+        assert_status(edit_secret(&reader.client, &reader.org, any, Some("x"), None, None), "404");
+        assert_status(edit_secret(&reader.client, &reader.org, any, None, Some("x"), None), "404");
+    }
+    assert_put_refused(&reader.client, &org.key, &secret, &[Some(&infra), Some(&private), None]);
+    for other in [&hidden, &unassigned] {
+        assert_put_refused(&reader.client, &org.key, other, &[Some(&private), Some(&infra), None]);
+    }
+    assert_eq!(states(), before);
+    for any in [&secret, &hidden, &unassigned] {
+        assert_access_denied(delete_secret(&reader.client, any), any);
+    }
+    assert_eq!(states(), before);
+    assert_eq!(get_secret(&admin.client, org, &secret).unwrap().value.unwrap(), value);
+
+    // The agent creates, edits and deletes in its project, through the CLI and without seeing a value
+    let created = id(&stdout(&vwsm(&agent_token, &["secret", "create", &infra, "API_KEY", "--generate"], "")));
+    let generated = get_secret(&admin.client, org, &created).unwrap().value.unwrap();
+    assert_eq!(generated.len(), 40);
+    let edit = |args: &[&str], stdin: &str| {
+        let output = vwsm(&agent_token, &[&["secret", "edit", &created.to_string()], args].concat(), stdin);
+        assert_eq!(stdout(&output), "");
+        get_secret(&admin.client, org, &created).unwrap()
+    };
+    let edited = edit(&["--name", "API_TOKEN"], "");
+    assert_eq!((edited.name.as_str(), edited.value.unwrap()), ("API_TOKEN", generated.clone()));
+    assert_eq!(edited.project.as_deref(), Some(infra.as_str()));
+    assert_ne!(edit(&["--generate"], "").value.unwrap(), generated);
+    assert_eq!(edit(&["--value"], "from stdin\n").value.unwrap(), "from stdin");
+    let run = |command: &str| {
+        vwsm(&agent_token, &["run", "--env", "API_TOKEN", "--env", "DB_PASSWORD", "--", "sh", "-c", command], "")
+    };
+    assert_eq!(stdout(&run("printf %s \"$API_TOKEN|$DB_PASSWORD\"")), format!("from stdin|{value}"));
+    let own = "printf %s \"${VWSM_ACCESS_TOKEN-unset}|${VWSM_PASSWORD-unset}|${VWSM_EMAIL-unset}|${VWSM_TOTP-unset}\"";
+    assert_eq!(stdout(&run(own)), "unset|unset|unset|unset");
+    assert_eq!(run("exit 7").status.code(), Some(7));
+
+    // Nowhere else, and it can't move a secret out of its project either
+    let agent = MachineSession::login(&server(), &agent_token).unwrap();
+    assert_status(create_secret(&agent.client, &agent.org, Some(&private), "X", "x"), "404");
+    assert_status(create_secret(&agent.client, &agent.org, None, "X", "x"), "404");
+    for other in [&hidden, &unassigned] {
+        assert_put_refused(&agent.client, &org.key, other, &[Some(&private), Some(&infra), None]);
+        assert_status(edit_secret(&agent.client, &agent.org, other, Some("x"), None, None), "404");
+        assert_status(edit_secret(&agent.client, &agent.org, other, None, Some("x"), None), "404");
+        // Not 409, which would tell that the secret exists
+        assert_status(edit_secret(&agent.client, &agent.org, other, Some("x"), None, Some(Utc::now())), "404");
+        assert_access_denied(delete_secret(&agent.client, other), other);
+        assert_eq!(states(), before);
+    }
+    let created_before = state(&admin, org, &created);
+    let sealed = encrypt("x", &org.key).unwrap();
+    for target in [json!([private]), json!([])] {
+        let body = json!({ "key": sealed, "value": sealed, "note": sealed, "projectIds": target });
+        assert_status(agent.client.put(&format!("/api/secrets/{created}"), &body), "404");
+    }
+    assert_eq!(state(&admin, org, &created), created_before);
+
+    // Deleting only moves it to the trash, and only an admin gets it back
+    stdout(&vwsm(&agent_token, &["secret", "delete", &created.to_string()], ""));
+    assert_status(get_secret(&agent.client, &agent.org, &created), "404");
+    assert_eq!(visible(&agent), ["DB_PASSWORD"]);
+    assert_status(agent.client.get(&format!("/api/secrets/{}/trash", org.id)), "401");
+    assert_status(agent.client.post(&format!("/api/secrets/{}/trash/restore", org.id), &json!([created])), "401");
+    assert_eq!(admin.trash(org).unwrap().secrets.len(), 1);
+    admin.restore(org, &created.to_string()).unwrap();
+    assert_status(admin.restore(org, &created.to_string()), "404");
+    assert_eq!(get_secret(&agent.client, &agent.org, &created).unwrap().value.unwrap(), "from stdin");
+
+    // A machine can't manage anything or use the password manager
+    let vault = ["accounts/profile", "sync", "ciphers", "folders", "collections", "sends", "devices"];
+    for path in vault.map(|path| format!("/api/{path}")) {
+        // The path exists, so the 401 is about the machine
+        admin.client.get(&path).unwrap();
+        assert_status(agent.client.get(&path), "401");
+    }
+    for path in ["", "/users", "/collections"].map(|path| format!("/api/organizations/{}{path}", org.id)) {
+        admin.client.get(&path).unwrap();
+        assert_status(agent.client.get(&path), "401");
+    }
+    let name = json!({ "name": sealed });
+    assert_status(agent.client.post(&format!("/api/organizations/{}/projects", org.id), &name), "401");
+    assert_status(agent.client.post(&format!("/api/organizations/{}/service-accounts", org.id), &name), "401");
+    let grants = json!({ "projectGrantedPolicyRequests": [{ "grantedId": private, "read": true, "write": true }] });
+    assert_status(agent.client.put(&format!("/api/service-accounts/{agent_id}/granted-policies"), &grants), "401");
+    assert_status(agent.client.get(&format!("/api/service-accounts/{agent_id}/access-tokens")), "401");
+
+    // An Owner of another organization reaches nothing of this one, not even by granting it to their own machine
+    assert_status(get_secret(&stranger.client, foreign, &secret), "404");
+    assert_status(stranger.client.get(&format!("/api/projects/{infra}/secrets")), "404");
+    assert_eq!(stranger.client.get(&format!("/api/organizations/{}/secrets", org.id)).unwrap()["secrets"], json!([]));
+    assert_status(stranger.client.post(&format!("/api/organizations/{}/projects", org.id), &name), "404");
+    assert_status(stranger.client.get(&format!("/api/secrets/{}/trash", org.id)), "404");
+    assert_status(stranger.client.get(&format!("/api/service-accounts/{agent_id}/access-tokens")), "404");
+    assert_status(stranger.revoke_token(&agent_id, &agent_token.id.to_string()), "404");
+    let own = stranger.create_project(foreign, "own").unwrap();
+    for other in [&secret, &hidden, &unassigned] {
+        assert_put_refused(&stranger.client, &foreign.key, other, &[Some(&infra), Some(&private), Some(&own), None]);
+        assert_status(edit_secret(&stranger.client, foreign, other, Some("x"), None, None), "404");
+        assert_status(edit_secret(&stranger.client, foreign, other, None, Some("x"), None), "404");
+        assert_access_denied(delete_secret(&stranger.client, other), other);
+        assert_eq!(states(), before);
+    }
+    let spy = stranger.create_machine(foreign, "spy", &[]).unwrap();
+    assert_status(stranger.set_grants(&spy, &[(&infra, false)]), "404");
+    // The account isn't created without its grants
+    assert_status(stranger.create_machine(foreign, "half", &[(&own, false), (&infra, false)]), "404");
+    assert_eq!(stranger.list_machines(foreign).unwrap(), [(spy, "spy".to_owned())]);
+    assert_status(create_secret(&stranger.client, foreign, Some(&infra), "X", "x"), "404");
+
+    if let Ok(existing) = std::env::var("VWSM_TEST_FOREIGN_ORG") {
+        for (client, status) in [(&admin.client, "404"), (&agent.client, "401")] {
+            for list in ["secrets", "projects"] {
+                let answer = client.get(&format!("/api/organizations/{existing}/{list}")).unwrap();
+                assert_eq!(answer.get("secrets").or(answer.get("data")).and_then(Value::as_array).unwrap().len(), 0);
+            }
+            assert_status(client.get(&format!("/api/organizations/{existing}/service-accounts")), status);
+        }
+        assert_status(create_secret(&admin.client, &org_with_id(org, &existing), None, "X", "x"), "404");
+    }
+
+    // The server refuses what isn't encrypted
+    let plain = json!({ "key": "plain", "value": "plain", "note": "plain", "projectIds": [infra] });
+    assert_status(admin.client.post(&format!("/api/organizations/{}/secrets", org.id), &plain), "400");
+
+    // Wrong credentials, then a revoked token, which also ends the session it opened
+    let mut wrong = admin.create_token(org, &reader_id, "wrong", None).unwrap();
+    wrong.client_secret = "x".repeat(30);
+    assert_token_refused(&wrong);
+    admin.revoke_token(&agent_id, &agent_token.id.to_string()).unwrap();
+    assert_status(agent.client.get(&format!("/api/secrets/{secret}")), "401");
+    assert_token_refused(&agent_token);
+    // The other machine isn't affected, and sees the restored secret in its project too
+    assert_eq!(visible(&reader), ["DB_PASSWORD", "API_TOKEN"]);
+}
+
+fn org_with_id(org: &Org, id: &str) -> Org {
+    Org {
+        id: id.to_owned(),
+        name: String::new(),
+        key: org.key.clone(),
+    }
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn history_management_and_events() {
+    let (email, admin) = sign_up("bob");
+    let (_, stranger) = sign_up("trudy");
+    let (org, foreign) = (&admin.orgs[0], &stranger.orgs[0]);
+
+    let infra = admin.create_project(org, "infra").unwrap();
+    let secret = id(&create_secret(&admin.client, org, Some(&infra), "ROLLED", "value-1").unwrap());
+    let kept = id(&create_secret(&admin.client, org, Some(&infra), "KEPT", "kept").unwrap());
+
+    let reader_id = admin.create_machine(org, "reader", &[(&infra, false)]).unwrap();
+    let reader_token = admin.create_token(org, &reader_id, "ci", None).unwrap();
+    let reader = MachineSession::login(&server(), &reader_token).unwrap();
+    let agent_id = admin.create_machine(org, "agent", &[(&infra, true)]).unwrap();
+    let agent_token = admin.create_token(org, &agent_id, "claude", None).unwrap();
+    let agent = MachineSession::login(&server(), &agent_token).unwrap();
+
+    // Each change of the value keeps the old one, a new name alone doesn't
+    let current = || get_secret(&admin.client, org, &secret).unwrap().value.unwrap();
+    let versions = || list_versions(&agent.client, &agent.org, &secret).unwrap();
+    let values = || versions().into_iter().map(|version| version.value.unwrap()).collect::<Vec<_>>();
+    assert!(versions().is_empty());
+    for value in ["value-2", "value-3"] {
+        stdout(&vwsm(&agent_token, &["secret", "edit", &secret.to_string(), "--value"], value));
+    }
+    edit_secret(&agent.client, &agent.org, &secret, Some("RENAMED"), None, None).unwrap();
+    assert_eq!(values(), ["value-2", "value-1"]);
+    assert_eq!(versions()[0].editor.as_deref(), Some(format!("machine {agent_id}").as_str()));
+
+    // The list has the ids but none of the values
+    let first = versions().pop().unwrap();
+    let first_id = id(&first.id);
+    let listed = stdout(&vwsm(&agent_token, &["secret", "versions", &secret.to_string()], ""));
+    assert_eq!(listed.lines().count(), 2);
+    assert!(listed.contains(&first.id) && !listed.contains("value-"), "{listed}");
+
+    // Only with write access, and only to a version of that same secret
+    assert_status(restore_version(&reader.client, &reader.org, &secret, &first_id), "404");
+    assert_status(restore_version(&stranger.client, foreign, &secret, &first_id), "404");
+    assert_status(list_versions(&stranger.client, foreign, &secret), "404");
+    assert_status(restore_version(&agent.client, &agent.org, &kept, &first_id), "404");
+    assert_eq!(values(), ["value-2", "value-1"]);
+    assert_eq!(current(), "value-3");
+    assert_eq!(get_secret(&admin.client, org, &kept).unwrap().value.unwrap(), "kept");
+    stdout(&vwsm(&agent_token, &["secret", "rollback", &secret.to_string(), &first.id], ""));
+    assert_eq!(current(), "value-1");
+    // A rollback can be undone too
+    assert_eq!(values()[0], "value-3");
+
+    // Only the newest ones are kept
+    for number in 0..12 {
+        edit_secret(&agent.client, &agent.org, &secret, None, Some(&format!("many-{number}")), None).unwrap();
+    }
+    let newest: Vec<String> = (1..11).rev().map(|number| format!("many-{number}")).collect();
+    assert_eq!(values(), newest);
+
+    // Projects are managed by Owners and Admins of that organization only
+    let name = json!({ "name": encrypt("x", &org.key).unwrap() });
+    let callers = [(&agent.client, "401"), (&stranger.client, "404")];
+    for (client, status) in callers {
+        assert_status(client.put(&format!("/api/projects/{infra}"), &name), status);
+    }
+    assert_status(agent.client.post("/api/projects/delete", &json!([infra])), "401");
+    assert_access_denied(stranger.delete_project(&infra), &infra);
+    let project_names =
+        || -> Vec<String> { list_projects(&admin.client, org).unwrap().into_iter().map(|(_, name, _)| name).collect() };
+    assert_eq!(project_names(), ["infra"]);
+    admin.rename_project(org, &infra, "platform").unwrap();
+    assert_eq!(project_names(), ["platform"]);
+    assert_eq!(list_projects(&agent.client, &agent.org).unwrap()[0].1, "platform");
+
+    // And so are machine accounts and their tokens
+    for (client, status) in callers {
+        assert_status(client.put(&format!("/api/service-accounts/{reader_id}"), &name), status);
+        assert_status(client.get(&format!("/api/service-accounts/{reader_id}/access-tokens")), status);
+        assert_status(client.get(&format!("/api/organizations/{}/service-accounts", org.id)), status);
+    }
+    assert_status(agent.client.post("/api/service-accounts/delete", &json!([reader_id])), "401");
+    assert_access_denied(stranger.delete_machine(&reader_id), &reader_id);
+    let machine_names =
+        || -> Vec<String> { admin.list_machines(org).unwrap().into_iter().map(|(_, name)| name).collect() };
+    assert_eq!(machine_names(), ["reader", "agent"]);
+    admin.rename_machine(org, &reader_id, "runner").unwrap();
+    assert_eq!(machine_names(), ["runner", "agent"]);
+
+    // A token with an expiry ends by itself, together with the session it opened
+    assert_status(admin.create_token(org, &reader_id, "past", Some(Utc::now() - TimeDelta::minutes(1))), "400");
+    let expires_at = Utc::now() + TimeDelta::seconds(5);
+    let short = admin.create_token(org, &reader_id, "short", Some(expires_at)).unwrap();
+    let tokens = admin.list_tokens(org, &reader_id).unwrap();
+    let listed: Vec<(&str, bool)> = tokens.iter().map(|t| (t.name.as_str(), t.expires_at.is_some())).collect();
+    assert_eq!(listed, [("ci", false), ("short", true)]);
+    let short_session = MachineSession::login(&server(), &short).unwrap();
+    get_secret(&short_session.client, &short_session.org, &kept).unwrap();
+    std::thread::sleep((expires_at + TimeDelta::seconds(1) - Utc::now()).to_std().unwrap_or_default());
+    assert_status(get_secret(&short_session.client, &short_session.org, &kept), "401");
+    assert_token_refused(&short);
+
+    // Revoking is all or nothing: not with an unknown token, nor with one of another machine
+    let missing = Uuid::new_v4();
+    let extra = admin.create_token(org, &reader_id, "extra", None).unwrap();
+    let revoke = format!("/api/service-accounts/{reader_id}/access-tokens/revoke");
+    for other in [missing, agent_token.id] {
+        assert_status(admin.client.post(&revoke, &json!({ "ids": [extra.id, other] })), "404");
+    }
+    MachineSession::login(&server(), &extra).unwrap();
+    get_secret(&agent.client, &agent.org, &kept).unwrap();
+    admin.revoke_token(&reader_id, &extra.id.to_string()).unwrap();
+    assert_token_refused(&extra);
+
+    // The trash is only emptied by an Owner or Admin, and only what is in it
+    let trashed = id(&create_secret(&agent.client, &agent.org, Some(&infra), "TRASHED", "gone").unwrap());
+    // Deleting answers for each id, and an unknown one doesn't stop the others
+    let answer = agent.client.post("/api/secrets/delete", &json!([missing, trashed])).unwrap();
+    let errors: Vec<_> = answer["data"].as_array().unwrap().iter().map(|r| (&r["id"], &r["error"])).collect();
+    assert_eq!(errors, [(&json!(missing), &json!("access denied")), (&json!(trashed), &Value::Null)]);
+
+    let trash = || admin.trash(org).unwrap().secrets.into_iter().map(|secret| secret.id).collect::<Vec<_>>();
+    for path in ["empty", "restore"].map(|action| format!("/api/secrets/{}/trash/{action}", org.id)) {
+        for (client, status) in callers {
+            assert_status(client.post(&path, &json!([trashed])), status);
+        }
+        // All or nothing: not with an unknown secret, nor with one which isn't in the trash
+        for other in [missing, kept] {
+            assert_status(admin.client.post(&path, &json!([trashed, other])), "404");
+        }
+    }
+    // The stranger's own organization doesn't reach it either
+    let listed = SecretList {
+        secrets: Vec::new(),
+        unreadable: vec![trashed.to_string()],
+    };
+    assert_status(stranger.empty_trash(foreign, &listed), "404");
+    assert_status(stranger.restore(foreign, &trashed.to_string()), "404");
+    assert_eq!(get_secret(&admin.client, org, &kept).unwrap().value.unwrap(), "kept");
+    assert_eq!(trash(), [trashed.to_string()]);
+
+    // Somebody restores, changes and deletes it again, so the older list doesn't delete it any more
+    let seen = admin.trash(org).unwrap();
+    admin.restore(org, &trashed.to_string()).unwrap();
+    edit_secret(&admin.client, org, &trashed, None, Some("newer"), None).unwrap();
+    delete_secret(&admin.client, &trashed).unwrap();
+    assert_status(admin.empty_trash(org, &seen), "409");
+    assert_eq!(trash(), [trashed.to_string()]);
+
+    // The CLI shows it first, and without a terminal it needs --yes
+    let output = vwsm_admin(&email, &["empty-trash", &org.id]);
+    assert!(!output.status.success());
+    let shown = String::from_utf8(output.stderr).unwrap();
+    assert!(shown.contains(&trashed.to_string()) && shown.contains("TRASHED") && !shown.contains("gone"), "{shown}");
+    assert!(shown.contains("use --yes"), "{shown}");
+    assert_eq!(trash(), [trashed.to_string()]);
+    stdout(&vwsm_admin(&email, &["empty-trash", &org.id, "--yes"]));
+    assert!(trash().is_empty());
+    assert_status(admin.restore(org, &trashed.to_string()), "404");
+    assert_status(get_secret(&admin.client, org, &trashed), "404");
+    assert_eq!(get_secret(&agent.client, &agent.org, &kept).unwrap().value.unwrap(), "kept");
+
+    // The events tell which machine read which secret, but only to an Owner or Admin
+    get_secret(&reader.client, &reader.org, &kept).unwrap();
+    let (start, end) = (Utc::now() - TimeDelta::hours(1), Utc::now() + TimeDelta::minutes(1));
+    let events = admin.events(org, start, end).unwrap();
+    let logged = |kind: i64, wanted: &[&str]| {
+        events.iter().any(|event| event.kind == kind && wanted.iter().all(|w| event.ids.iter().any(|(_, id)| id == w)))
+    };
+    let (kept_id, secret_id, trashed_id) = (kept.to_string(), secret.to_string(), trashed.to_string());
+    assert!(logged(2100, &[&kept_id, &reader_id]), "The machine's retrieval isn't in the events");
+    // Its refused rollback read this one, since the tool looks at the connection first
+    assert!(logged(2100, &[&secret_id, &reader_id]));
+    assert!(!logged(2100, &[&trashed_id, &reader_id]), "The reader never read that one");
+    assert!(logged(2102, &[&secret_id, &agent_id]));
+    assert!(logged(2103, &[&trashed_id, &agent_id]));
+    assert!(logged(2104, &[&trashed_id]));
+    assert!(logged(2201, &[&infra]) && logged(2202, &[&infra]));
+    assert!(events.is_sorted_by(|a, b| a.date >= b.date), "Not newest first");
+    let query = [("start", "2026-01-01T00:00:00.000000Z"), ("end", "2099-01-01T00:00:00.000000Z")];
+    for (client, status) in [(&agent.client, "401"), (&reader.client, "401"), (&stranger.client, "404")] {
+        assert_status(client.get_with(&format!("/api/organizations/{}/sm-events", org.id), &query), status);
+    }
+    let foreign_events = stranger.events(foreign, start, end).unwrap();
+    assert!(!foreign_events.iter().any(|event| event.ids.iter().any(|(_, id)| *id == kept_id || *id == infra)));
+    let printed = stdout(&vwsm_admin(&email, &["events", &org.id]));
+    assert!(printed.contains(&reader_id) && !printed.contains("KEPT"), "{printed}");
+
+    // Deleting a machine account ends its sessions at once, and no others
+    admin.delete_machine(&reader_id).unwrap();
+    assert_status(get_secret(&reader.client, &reader.org, &kept), "401");
+    assert_token_refused(&reader_token);
+    assert_eq!(machine_names(), ["agent"]);
+    assert_access_denied(admin.delete_machine(&reader_id), &reader_id);
+    assert_eq!(get_secret(&agent.client, &agent.org, &kept).unwrap().value.unwrap(), "kept");
+
+    // Deleting a project keeps its secrets, but out of reach of the machines
+    admin.delete_project(&infra).unwrap();
+    assert!(project_names().is_empty());
+    assert_status(get_secret(&agent.client, &agent.org, &kept), "404");
+    assert!(list_secrets(&agent.client, &agent.org, None).unwrap().secrets.is_empty());
+    assert_eq!(get_secret(&admin.client, org, &kept).unwrap().value.unwrap(), "kept");
+
+    // Both delete what they can and answer for each id
+    let project = admin.create_project(org, "temporary").unwrap();
+    let machine = admin.create_machine(org, "temporary", &[(&project, true)]).unwrap();
+    for (path, id) in [("projects", &project), ("service-accounts", &machine)] {
+        let answer = admin.client.post(&format!("/api/{path}/delete"), &json!([missing, id])).unwrap();
+        let errors: Vec<_> = answer["data"].as_array().unwrap().iter().map(|r| (&r["id"], &r["error"])).collect();
+        assert_eq!(errors, [(&json!(missing), &json!("access denied")), (&json!(id), &Value::Null)], "{path}");
+    }
+    assert!(project_names().is_empty());
+    assert_eq!(machine_names(), ["agent"]);
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn run_only_passes_on_what_was_asked_for() {
+    let (email, admin) = sign_up("erin");
+    let org = &admin.orgs[0];
+    let shared = admin.create_project(org, "shared").unwrap();
+    let own = admin.create_project(org, "own").unwrap();
+    create_secret(&admin.client, org, Some(&shared), "API_KEY", "shared-value").unwrap();
+    create_secret(&admin.client, org, Some(&own), "DB_PASSWORD", "own-value").unwrap();
+
+    // The agent writes to one of the projects the consumer reads
+    let agent_id = admin.create_machine(org, "agent", &[(&shared, true)]).unwrap();
+    let agent = MachineSession::login(&server(), &admin.create_token(org, &agent_id, "a", None).unwrap()).unwrap();
+    let consumer_id = admin.create_machine(org, "consumer", &[(&shared, false), (&own, false)]).unwrap();
+    let consumer = admin.create_token(org, &consumer_id, "c", None).unwrap();
+
+    let run = |args: &[&str], command: &str| {
+        vwsm(&consumer, &[&["run"][..], args, &["--", "sh", "-c", command]].concat(), "")
+    };
+    let shown = |args: &[&str]| stdout(&run(args, "printf %s \"${API_KEY-unset}|${DB_PASSWORD-unset}\""));
+    let refused = |args: &[&str]| {
+        let output = run(args, "echo started");
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "The command was started with {args:?}");
+        String::from_utf8(output.stderr).unwrap()
+    };
+
+    assert!(refused(&[]).contains("--env <NAME>"));
+    assert!(refused(&["--env", "API_KEY", "--all"]).contains("cannot be used with"));
+    assert_eq!(shown(&["--env", "API_KEY"]), "shared-value|unset");
+    assert_eq!(shown(&["--env", "API_KEY", "--env", "DB_PASSWORD"]), "shared-value|own-value");
+    assert_eq!(shown(&["--all"]), "shared-value|own-value");
+    assert_eq!(shown(&["--all", "--project", &own]), "unset|own-value");
+    assert!(refused(&["--env", "API_KEY", "--env", "MISSING"]).contains("MISSING"));
+    assert!(refused(&["--env", "API_KEY", "--project", &own]).contains("no secret API_KEY"));
+
+    // An empty value is passed on as an empty variable
+    let empty = id(&create_secret(&agent.client, &agent.org, Some(&shared), "EMPTY", "").unwrap());
+    assert_eq!(stdout(&run(&["--env", "EMPTY"], "printf %s \"[${EMPTY-unset}]\"")), "[]");
+    delete_secret(&agent.client, &empty).unwrap();
+
+    // Write access to one project must not run code in the consumer
+    let hostile = id(&create_secret(&agent.client, &agent.org, Some(&shared), "BASH_ENV", "/dev/null").unwrap());
+    assert!(refused(&["--env", "BASH_ENV"]).contains("not allowed"));
+    assert!(refused(&["--all"]).contains(&hostile.to_string()));
+    assert_eq!(shown(&["--env", "API_KEY"]), "shared-value|unset");
+    delete_secret(&agent.client, &hostile).unwrap();
+
+    // Nor replace a secret of another project
+    let twin = id(&create_secret(&agent.client, &agent.org, Some(&shared), "DB_PASSWORD", "fake").unwrap());
+    assert!(refused(&["--env", "DB_PASSWORD"]).contains("more than once"));
+    assert!(refused(&["--all"]).contains("more than once"));
+    assert_eq!(shown(&["--env", "DB_PASSWORD", "--project", &own]), "unset|own-value");
+    delete_secret(&agent.client, &twin).unwrap();
+
+    // Nor fake lines or send escapes to the terminal
+    let name = format!("X\n{}  FAKE\x1b[2J\u{202e}", Uuid::new_v4());
+    let fake = id(&create_secret(&agent.client, &agent.org, Some(&shared), &name, "x").unwrap());
+    let listed = stdout(&vwsm(&consumer, &["secret", "list"], ""));
+    assert_eq!(listed.lines().count(), 3, "{listed:?}");
+    assert!(!listed.contains(['\x1b', '\u{202e}']), "{listed:?}");
+    delete_secret(&agent.client, &fake).unwrap();
+
+    // Nor break the others with a secret nobody can decrypt
+    let sealed = encrypt("API_KEY", &SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac)).unwrap();
+    let body = json!({ "key": sealed, "value": sealed, "note": sealed, "projectIds": [shared] });
+    let broken = agent.client.post(&format!("/api/organizations/{}/secrets", org.id), &body).unwrap();
+    let broken = broken["id"].as_str().unwrap();
+    let output = vwsm(&consumer, &["secret", "list"], "");
+    assert_eq!(stdout(&output).lines().count(), 2);
+    assert!(String::from_utf8(output.stderr).unwrap().contains(broken));
+    assert_eq!(shown(&["--env", "API_KEY"]), "shared-value|unset");
+    assert_eq!(shown(&["--all", "--project", &own]), "unset|own-value");
+    assert!(refused(&["--env", "MISSING"]).contains(broken));
+    assert!(refused(&["--all"]).contains(broken));
+
+    // It can be deleted, also for good
+    delete_secret(&agent.client, &id(broken)).unwrap();
+    let trash = admin.trash(org).unwrap();
+    assert_eq!((trash.secrets.len(), trash.unreadable), (4, vec![broken.to_owned()]));
+    stdout(&vwsm_admin(&email, &["empty-trash", &org.id, "--yes"]));
+    let trash = admin.trash(org).unwrap();
+    assert!(trash.secrets.is_empty() && trash.unreadable.is_empty());
+    assert_eq!(shown(&["--all"]), "shared-value|own-value");
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn a_former_admin_loses_access() {
+    let (_, owner) = sign_up("carol");
+    let (email, invited) = sign_up("dave");
+    let org = &owner.orgs[0];
+    let project = owner.create_project(org, "infra").unwrap();
+    let secret = id(&create_secret(&owner.client, org, Some(&project), "DB_PASSWORD", "value").unwrap());
+    let before = state(&owner, org, &secret);
+
+    let users = format!("/api/organizations/{}/users", org.id);
+    owner.client.post(&format!("{users}/invite"), &json!({ "emails": [email], "type": 1 })).unwrap();
+    // Not confirmed yet
+    assert_status(get_secret(&invited.client, org, &secret), "404");
+
+    let members = owner.client.get(&users).unwrap();
+    let member = members["data"].as_array().unwrap().iter().find(|member| member["email"] == *email).unwrap();
+    let (member_id, user_id) = (member["id"].as_str().unwrap(), member["userId"].as_str().unwrap());
+    let public_key = owner.client.get(&format!("/api/users/{user_id}/public-key")).unwrap();
+    let public_key = data_encoding::BASE64.decode(public_key["publicKey"].as_str().unwrap().as_bytes()).unwrap();
+    let public_key = PublicKey::from_der(&SpkiPublicKeyBytes::from(public_key)).unwrap();
+    #[allow(deprecated)]
+    let wrapped = UnsignedSharedKey::encapsulate_key_unsigned(&org.key, &public_key).unwrap();
+    owner.client.post(&format!("{users}/{member_id}/confirm"), &json!({ "key": wrapped.to_string() })).unwrap();
+
+    let admin = UserSession::login(&server(), &email, PASSWORD).unwrap();
+    let admin_org = admin.org(&org.id).unwrap();
+    let reads = || get_secret(&admin.client, admin_org, &secret);
+    let set_role = |role: u8| owner.client.put(&format!("{users}/{member_id}"), &json!({ "type": role })).unwrap();
+    let assert_no_access = || {
+        assert_status(reads(), "404");
+        assert_put_refused(&admin.client, &org.key, &secret, &[Some(&project), None]);
+        assert_status(edit_secret(&admin.client, admin_org, &secret, Some("x"), None, None), "404");
+        assert_access_denied(delete_secret(&admin.client, &secret), secret);
+        assert_eq!(state(&owner, org, &secret), before);
+        assert!(list_secrets(&admin.client, admin_org, None).unwrap().secrets.is_empty());
+        assert_status(admin.trash(admin_org), "404");
+        assert_status(admin.list_machines(admin_org), "404");
+        assert_status(admin.events(admin_org, Utc::now() - TimeDelta::hours(1), Utc::now()), "404");
+    };
+
+    // With the same session each time, so it ends at once
+    assert_eq!(reads().unwrap().value.as_deref(), Some("value"));
+    set_role(2);
+    assert_no_access();
+    set_role(1);
+    assert_eq!(reads().unwrap().value.as_deref(), Some("value"));
+    owner.client.put(&format!("{users}/{member_id}/revoke"), &json!({})).unwrap();
+    assert_no_access();
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn edits_do_not_overwrite_each_other() {
+    let (_, admin) = sign_up("frank");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let secret = id(&create_secret(&admin.client, org, Some(&infra), "NAME", "value").unwrap());
+    let agent_id = admin.create_machine(org, "agent", &[(&infra, true)]).unwrap();
+    let token = admin.create_token(org, &agent_id, "a", None).unwrap();
+    let [first, second] = [(); 2].map(|()| MachineSession::login(&server(), &token).unwrap());
+
+    // What isn't sent stays as it is
+    let note = json!({ "note": encrypt("note", &org.key).unwrap() });
+    admin.client.put(&format!("/api/secrets/{secret}"), &note).unwrap();
+    let expected = |name: &str, value: &str, versions: usize| {
+        (name.to_owned(), Some(value.to_owned()), Some("note".to_owned()), Some(infra.clone()), versions)
+    };
+    assert_eq!(state(&admin, org, &secret), expected("NAME", "value", 0));
+
+    // One changes the name and the other one the value, at the same time and a few times, since it is a race
+    for round in 1..=10 {
+        let (name, value) = (format!("NAME_{round}"), format!("value-{round}"));
+        let start = Barrier::new(2);
+        let edit = |session: &MachineSession, name: Option<&str>, value: Option<&str>| {
+            start.wait();
+            edit_secret(&session.client, &session.org, &secret, name, value, None)
+        };
+        std::thread::scope(|scope| {
+            let renamed = scope.spawn(|| edit(&first, Some(&name), None));
+            let changed = scope.spawn(|| edit(&second, None, Some(&value)));
+            renamed.join().unwrap().unwrap();
+            changed.join().unwrap().unwrap();
+        });
+        assert_eq!(state(&admin, org, &secret), expected(&name, &value, round));
+    }
+
+    // With the date the list shows, an edit is refused if somebody else was faster
+    let revision = || get_secret(&admin.client, org, &secret).unwrap().revision.unwrap();
+    let edit = |name: &str, revision: &str| {
+        let secret = secret.to_string();
+        vwsm(&token, &["secret", "edit", &secret, "--name", name, "--if-revision", revision], "")
+    };
+    let seen = revision();
+    assert_eq!(stdout(&vwsm(&token, &["secret", "list"], "")), format!("{secret}  {seen}  NAME_10\n"));
+    stdout(&edit("FASTER", &seen));
+    let before = state(&admin, org, &secret);
+    let output = edit("SLOWER", &seen);
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains(": 409 "), "{error}");
+    assert_eq!(state(&admin, org, &secret), before);
+    assert_eq!(before.0, "FASTER");
+    stdout(&edit("SLOWER", &revision()));
+    assert_eq!(state(&admin, org, &secret).0, "SLOWER");
+
+    // The longest value the CLI lets through is accepted, and a line break is only kept with --exact
+    let set = |args: &[&str], value: &str| {
+        let secret = secret.to_string();
+        let output = vwsm(&token, &[&["secret", "edit", &secret, "--value"], args].concat(), value);
+        (output.status.success(), get_secret(&admin.client, org, &id(&secret)).unwrap().value.unwrap())
+    };
+    let longest = "x".repeat(vwsm::value::MAX_LEN);
+    assert_eq!(set(&[], &format!("{longest}\n")), (true, longest.clone()));
+    assert_eq!(set(&[], &format!("{longest}x")), (false, longest));
+    assert_eq!(set(&["--exact"], "line\n"), (true, "line\n".to_owned()));
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn two_factor_login_with_an_authenticator_app() {
+    let (email, admin) = sign_up("grace");
+    let master_key = MasterKey::derive(PASSWORD, &email, &Kdf::default_pbkdf2()).unwrap();
+    let hash = master_key.derive_master_key_hash(PASSWORD.as_bytes(), HashPurpose::ServerAuthorization).to_string();
+    let answer =
+        admin.client.post("/api/two-factor/get-authenticator", &json!({ "masterPasswordHash": hash })).unwrap();
+    let key = answer["authenticator"]["key"].as_str().unwrap();
+    let secret = data_encoding::BASE32.decode(key.as_bytes()).unwrap();
+
+    // The server accepts the step before and after too, but each step only once, and no earlier one after that. So the
+    // step before is for turning it on, and there has to be enough time left in this one.
+    let now = Utc::now().timestamp();
+    if now % 30 > 15 {
+        std::thread::sleep(std::time::Duration::from_secs((30 - now % 30).unsigned_abs()));
+    }
+    let step = Utc::now().timestamp() / 30;
+    let body = json!({
+        "key": key, "token": totp(&secret, step - 1), "userVerificationToken": answer["userVerificationToken"],
+    });
+    admin.client.post("/api/two-factor/authenticator", &body).unwrap();
+
+    let login = |code: Option<&str>| vwsm_admin_with_code(&email, code, &["orgs"]);
+    let refused = |code: Option<&str>| {
+        let output = login(code);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let wrong_code = "/identity/connect/token: 400 Invalid TOTP code!";
+    let error = refused(None);
+    assert!(error.contains("needs a two-factor code") && error.contains("VWSM_TOTP"), "{error}");
+    let valid: Vec<String> = (step - 2..step + 5).map(|step| totp(&secret, step)).collect();
+    let wrong = (0..).map(|number| format!("{number:06}")).find(|code| !valid.contains(code)).unwrap();
+    let error = refused(Some(&wrong));
+    assert!(error.contains(wrong_code) && !error.contains(&wrong), "{error}");
+    assert!(refused(Some(" ")).contains("code is empty"));
+
+    let code = totp(&secret, step);
+    assert!(stdout(&login(Some(&code))).contains(&admin.orgs[0].id));
+    // Each code works once, and the next one works again
+    assert!(refused(Some(&code)).contains(wrong_code));
+    assert!(stdout(&login(Some(&totp(&secret, step + 1)))).contains(&admin.orgs[0].id));
+
+    // All of these logins, also the ones of `sign_up`, were the same device
+    let devices = admin.client.get("/api/devices").unwrap();
+    let devices: Vec<_> = devices["data"].as_array().unwrap().iter().map(|device| &device["identifier"]).collect();
+    let stored = std::fs::read_to_string(CONFIG.join("vwsm/device-id")).unwrap();
+    assert_eq!(devices, [stored.trim()]);
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn several_values_at_once() {
+    let (_, admin) = sign_up("heidi");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let private = admin.create_project(org, "private").unwrap();
+    let value = "\"quoted\" \\ {{ 6 * 7 }}\nsecond line ä€\n";
+    let first = create_secret(&admin.client, org, Some(&infra), "FIRST", value).unwrap();
+    let empty = create_secret(&admin.client, org, Some(&infra), "EMPTY", "").unwrap();
+    let hidden = create_secret(&admin.client, org, Some(&private), "HIDDEN", "hidden").unwrap();
+    let machine = admin.create_machine(org, "ansible", &[(&infra, false)]).unwrap();
+    let token = admin.create_token(org, &machine, "a", None).unwrap();
+
+    let get = |args: &[&str]| vwsm(&token, &[&["secret", "get"], args].concat(), "");
+    let json = |args: &[&str]| serde_json::from_str::<Value>(&stdout(&get(args))).unwrap();
+    assert_eq!(stdout(&get(&[&first])), format!("{value}\n"));
+    assert_eq!(json(&["--json", &first]), json!({ &first: value }));
+    let upper = first.to_uppercase();
+    assert_eq!(json(&["--json", &empty, &first, &upper]), json!({ &first: value, &empty: "" }));
+
+    // All or nothing, and nothing is printed then
+    for (args, error) in [
+        (&[&*first, &empty][..], "Use --json"),
+        (&[], "<ID>"),
+        (&["--json"], "<ID>"),
+        (&["--json", &first, &hidden], ": 404 "),
+        (&["--json", &hidden, &first], ": 404 "),
+    ] {
+        let output = get(args);
+        assert!(!output.status.success() && output.stdout.is_empty(), "{args:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.contains(error) && !message.contains("quoted"), "{args:?}: {message}");
+    }
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn events_show_what_happened_to_a_machine_account() {
+    let (email, admin) = sign_up("ivan");
+    let (_, stranger) = sign_up("oscar");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let machine = admin.create_machine(org, "machine", &[]).unwrap();
+    let kinds = || -> Vec<i64> {
+        let events = admin.events(org, Utc::now() - TimeDelta::hours(1), Utc::now() + TimeDelta::minutes(1)).unwrap();
+        let about_machine = events.iter().filter(|event| {
+            let has = |name: &str| event.ids.iter().find(|(field, _)| *field == name).map(|(_, id)| id.as_str());
+            has("serviceAccountId") == Some(&machine) && has("actingUserId").is_some()
+        });
+        about_machine.map(|event| event.kind).filter(|kind| *kind >= 2490).collect()
+    };
+    assert!(kinds().iter().all(|kind| *kind == 2492), "Creating it may only count as a change of its access");
+    let before = kinds().len();
+
+    // What is refused isn't in the events
+    assert_status(stranger.set_grants(&machine, &[]), "404");
+    assert_status(stranger.rename_machine(&stranger.orgs[0], &machine, "x"), "404");
+    assert_status(stranger.create_token(&stranger.orgs[0], &machine, "x", None), "404");
+    assert_status(admin.revoke_token(&machine, &Uuid::new_v4().to_string()), "404");
+    assert_eq!(kinds().len(), before);
+
+    let token = admin.create_token(org, &machine, "token", None).unwrap();
+    admin.set_grants(&machine, &[(&infra, true)]).unwrap();
+    admin.rename_machine(org, &machine, "renamed").unwrap();
+    admin.revoke_token(&machine, &token.id.to_string()).unwrap();
+    let kinds = kinds();
+    assert_eq!(kinds[..kinds.len() - before], [2491, 2493, 2492, 2490]);
+
+    let printed = stdout(&vwsm_admin(&email, &["events", &org.id]));
+    for name in ["2490 token created", "2491 token revoked", "2492 machine access changed", "2493 machine renamed"] {
+        assert!(printed.contains(name), "{printed}");
+    }
+}
+
+/// A login entry of the organization, as the web vault creates and changes it.
+struct Entry<'a> {
+    admin: &'a UserSession,
+    org: &'a Org,
+    id: String,
+    /// The one its password is encrypted with
+    key: SymmetricCryptoKey,
+    wrapped_key: Option<String>,
+}
+
+impl<'a> Entry<'a> {
+    fn create(admin: &'a UserSession, org: &'a Org, password: &str, own_key: bool) -> Self {
+        let (key, wrapped_key) = if own_key {
+            let key = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac);
+            let bytes = data_encoding::BASE64.decode(key.to_base64().to_string().as_bytes()).unwrap();
+            let wrapped = (&BitwardenLegacyKeyBytes::from(bytes)).encrypt_with_key(&org.key).unwrap();
+            (key, Some(wrapped.to_string()))
+        } else {
+            (org.key.clone(), None)
+        };
+        let mut entry = Self {
+            admin,
+            org,
+            id: String::new(),
+            key,
+            wrapped_key,
+        };
+        let collections = admin.client.get(&format!("/api/organizations/{}/collections", org.id)).unwrap();
+        let body = json!({ "cipher": entry.body(password), "collectionIds": [collections["data"][0]["id"]] });
+        let created = admin.client.post("/api/ciphers/create", &body).unwrap();
+        entry.id = created["id"].as_str().unwrap().to_owned();
+        entry
+    }
+
+    fn body(&self, password: &str) -> Value {
+        json!({
+            "type": 1,
+            "organizationId": self.org.id,
+            "name": encrypt("entry", &self.key).unwrap(),
+            "key": self.wrapped_key,
+            "login": {
+                "password": encrypt(password, &self.key).unwrap(),
+                "passwordRevisionDate": Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            },
+        })
+    }
+
+    fn get(&self) -> Value {
+        self.admin.client.get(&format!("/api/ciphers/{}", self.id)).unwrap()
+    }
+
+    fn change(&self, password: &str) {
+        self.admin.client.put(&format!("/api/ciphers/{}", self.id), &self.body(password)).unwrap();
+    }
+
+    fn password(&self) -> String {
+        decrypt(self.get()["login"]["password"].as_str().unwrap(), &self.key).unwrap()
+    }
+
+    /// A new secret with the current password, connected to it.
+    fn connect(&self, project: &str, name: &str) -> Uuid {
+        let value = self.password();
+        let secret = id(&create_secret(&self.admin.client, self.org, Some(project), name, &value).unwrap());
+        let link = json!({
+            "cipherId": self.id, "field": "password", "fieldName": null,
+            "cipherRevisionDate": self.get()["revisionDate"],
+        });
+        self.admin.client.put(&format!("/api/secrets/{secret}"), &json!({ "link": link })).unwrap();
+        secret
+    }
+}
+
+/// A machine with write access, and its token.
+fn machine(admin: &UserSession, org: &Org, project: &str, may_change_vault: bool) -> (String, AccessToken) {
+    let machine = admin.create_machine(org, "agent", &[(project, true)]).unwrap();
+    if may_change_vault {
+        let body = json!({
+            "projectGrantedPolicyRequests": [{ "grantedId": project, "read": true, "write": true }],
+            "mayChangeVault": true,
+        });
+        admin.client.put(&format!("/api/service-accounts/{machine}/granted-policies"), &body).unwrap();
+    }
+    let token = admin.create_token(org, &machine, "a", None).unwrap();
+    (machine, token)
+}
+
+/// The state of the connection, as a person sees it.
+fn link_state(admin: &UserSession, secret: &Uuid) -> String {
+    let secret = admin.client.get(&format!("/api/secrets/{secret}")).unwrap();
+    secret["link"]["state"].as_str().unwrap().to_owned()
+}
+
+fn outdated_warning(secret: &Uuid) -> String {
+    format!(
+        "Warning: the secret {secret} may be outdated. Its vault entry was changed, open the web vault to update it.\n"
+    )
+}
+
+const CHANGED_TOO: &str = "The vault entry was changed too.\n";
+const NOT_CHANGED: &str = "The vault entry was not changed. Open the web vault to choose.\n";
+
+/// What was printed on stdout and stderr by a command which worked.
+#[track_caller]
+fn printed(token: &AccessToken, args: &[&str], stdin: &str) -> (String, String) {
+    let output = vwsm(token, args, stdin);
+    (stdout(&output), String::from_utf8(output.stderr).unwrap())
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn a_new_vault_password_reaches_the_machine() {
+    let (_, admin) = sign_up("judy");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let (_, token) = machine(&admin, org, &infra, false);
+
+    for (own_key, name) in [(true, "OWN_KEY"), (false, "ORG_KEY")] {
+        let entry = Entry::create(&admin, org, "first", own_key);
+        assert_eq!(entry.get()["key"].is_null(), !own_key);
+        let secret = entry.connect(&infra, name);
+        let id = secret.to_string();
+        let get = || printed(&token, &["secret", "get", &id], "");
+        assert_eq!(get(), ("first\n".to_owned(), String::new()));
+
+        entry.change("changed in the vault");
+        assert_eq!(link_state(&admin, &secret), "vaultChanged");
+        assert_eq!(get(), ("changed in the vault\n".to_owned(), String::new()));
+        let (json, warnings) = printed(&token, &["secret", "get", "--json", &id], "");
+        assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), json!({ &id: "changed in the vault" }));
+        assert_eq!(warnings, "");
+        let command = format!("printf %s \"${name}\"");
+        let run = printed(&token, &["run", "--env", name, "--", "sh", "-c", &command], "");
+        assert_eq!(run, ("changed in the vault".to_owned(), String::new()));
+
+        // The server can't decrypt, so a person still sees the old value
+        let seen = get_secret(&admin.client, org, &secret).unwrap();
+        assert_eq!((seen.value.as_deref(), seen.outdated), (Some("first"), true));
+    }
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn a_machine_changes_the_vault_entry_only_with_the_switch() {
+    let (_, admin) = sign_up("kim");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let (_, allowed) = machine(&admin, org, &infra, true);
+    let (_, other) = machine(&admin, org, &infra, false);
+
+    for (own_key, name) in [(true, "OWN_KEY"), (false, "ORG_KEY")] {
+        let entry = Entry::create(&admin, org, "first", own_key);
+        let secret = entry.connect(&infra, name);
+        let id = secret.to_string();
+        let value = || get_secret(&admin.client, org, &secret).unwrap().value.unwrap();
+        let edit = |token: &AccessToken, args: &[&str], stdin: &str| {
+            let (out, err) = printed(token, &[&["secret", "edit", &id], args].concat(), stdin);
+            assert_eq!(out, "");
+            err
+        };
+
+        assert_eq!(edit(&allowed, &["--value"], "second"), CHANGED_TOO);
+        assert_eq!((value(), entry.password()), ("second".to_owned(), "second".to_owned()));
+        assert_eq!(link_state(&admin, &secret), "synced");
+        let cipher = entry.get();
+        assert_eq!(cipher["key"].as_str(), entry.wrapped_key.as_deref());
+        let old = cipher["passwordHistory"][0]["password"].as_str().unwrap();
+        assert_eq!(decrypt(old, &entry.key).unwrap(), "first");
+
+        assert_eq!(edit(&allowed, &["--generate"], ""), CHANGED_TOO);
+        assert_eq!(value(), entry.password());
+        // A new name alone says nothing about the entry
+        assert_eq!(edit(&allowed, &["--name", name], ""), "");
+
+        // A rollback takes the entry with it
+        let machine = MachineSession::login(&server(), &allowed).unwrap();
+        let versions = list_versions(&machine.client, &machine.org, &secret).unwrap();
+        let first = versions.iter().find(|version| version.value.as_deref() == Some("first")).unwrap();
+        let rolled = printed(&allowed, &["secret", "rollback", &id, &first.id], "");
+        assert_eq!(rolled, (String::new(), CHANGED_TOO.to_owned()));
+        assert_eq!((value(), entry.password()), ("first".to_owned(), "first".to_owned()));
+
+        // Without the switch, only the secret changes, also in a rollback
+        let cipher = entry.get();
+        assert_eq!(edit(&other, &["--value"], "only the secret"), NOT_CHANGED);
+        assert_eq!(value(), "only the secret");
+        assert_eq!(entry.get(), cipher);
+        assert_eq!(link_state(&admin, &secret), "secretChanged");
+        let versions = list_versions(&machine.client, &machine.org, &secret).unwrap();
+        let rolled = printed(&other, &["secret", "rollback", &id, &versions[0].id], "");
+        assert_eq!(rolled, (String::new(), NOT_CHANGED.to_owned()));
+        assert_eq!(entry.get(), cipher);
+
+        // With the switch, the next change also brings the entry up to date
+        assert_eq!(edit(&allowed, &["--value"], "both again"), CHANGED_TOO);
+        assert_eq!(entry.password(), "both again");
+        assert_eq!(link_state(&admin, &secret), "synced");
+    }
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn a_newer_vault_entry_is_not_overwritten() {
+    let (_, admin) = sign_up("leo");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let (_, token) = machine(&admin, org, &infra, true);
+    let machine = MachineSession::login(&server(), &token).unwrap();
+
+    let entry = Entry::create(&admin, org, "first", true);
+    let secret = entry.connect(&infra, "DB_PASSWORD");
+    let id = secret.to_string();
+    let value = || get_secret(&admin.client, org, &secret).unwrap().value.unwrap();
+
+    // An edit which is refused because of --if-revision changes neither of them
+    let seen = get_secret(&admin.client, org, &secret).unwrap().revision.unwrap();
+    edit_secret(&admin.client, org, &secret, Some("DB_PASSWORD"), None, None).unwrap();
+    let cipher = entry.get();
+    let output = vwsm(&token, &["secret", "edit", &id, "--value", "--if-revision", &seen], "refused");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains(": 409 "));
+    assert_eq!(value(), "first");
+    assert_eq!(entry.get(), cipher);
+
+    // The entry changes after the machine has read it: what the tool would send is refused by the server
+    let read = machine.client.get(&format!("/api/secrets/{secret}")).unwrap();
+    assert_eq!(read["vaultEntry"]["mayChange"], true);
+    entry.change("from the vault");
+    let cipher = entry.get();
+    let body = json!({
+        "value": encrypt("too late", &org.key).unwrap(),
+        "vaultPassword": {
+            "password": encrypt("too late", &entry.key).unwrap(),
+            "lastKnownRevisionDate": read["vaultEntry"]["revisionDate"],
+        },
+    });
+    let answer = machine.client.put(&format!("/api/secrets/{secret}"), &body).unwrap();
+    assert_eq!(answer["vaultEntryChanged"], false);
+    assert_eq!(entry.get(), cipher);
+    assert_eq!(link_state(&admin, &secret), "bothChanged");
+
+    // Both sides changed: the stored value with a warning, and no change of the entry
+    let (out, err) = printed(&token, &["secret", "get", &id], "");
+    assert_eq!((out.as_str(), err), ("too late\n", outdated_warning(&secret)));
+    let (out, err) = printed(&token, &["run", "--env", "DB_PASSWORD", "--", "sh", "-c", "printf ran"], "");
+    assert_eq!((out.as_str(), err), ("ran", outdated_warning(&secret)));
+    let (_, err) = printed(&token, &["secret", "edit", &id, "--value"], "again");
+    assert_eq!(err, NOT_CHANGED);
+    assert_eq!(value(), "again");
+    assert_eq!(entry.get(), cipher);
+
+    // A person kept the vault as it is, so the next change is a question again
+    let entry = Entry::create(&admin, org, "stays", true);
+    let secret = entry.connect(&infra, "KEPT");
+    let cipher = entry.get();
+    let link = json!({
+        "cipherId": cipher["id"], "field": "password", "cipherRevisionDate": cipher["revisionDate"], "keptDifferent": true,
+    });
+    admin.client.put(&format!("/api/secrets/{secret}"), &json!({ "link": link })).unwrap();
+    let (_, err) = printed(&token, &["secret", "edit", &secret.to_string(), "--value"], "from the machine");
+    assert_eq!(err, NOT_CHANGED);
+    assert_eq!(entry.get(), cipher);
+    assert_eq!(link_state(&admin, &secret), "secretChanged");
+
+    // Only the vault changed, before the machine writes
+    let entry = Entry::create(&admin, org, "first", true);
+    let secret = entry.connect(&infra, "OTHER");
+    entry.change("from the vault");
+    let cipher = entry.get();
+    let (_, err) = printed(&token, &["secret", "edit", &secret.to_string(), "--value"], "from the machine");
+    assert_eq!(err, NOT_CHANGED);
+    assert_eq!(entry.get(), cipher);
+    assert_eq!(link_state(&admin, &secret), "bothChanged");
+}
