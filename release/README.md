@@ -17,7 +17,30 @@ An error in the code can give an attacker access to your passwords.
 | Event log | The list that shows who read or changed a secret |
 | Tag | The name of a version in Git, for example `1.38.0` |
 
+## Repositories
+
+| Repository | Contents |
+|---|---|
+| [vaultwarden-sm](https://github.com/j551n-ncloud/vaultwarden-sm/tree/secrets-manager) | The server, branch `secrets-manager` |
+| [vaultwarden-web](https://github.com/j551n-ncloud/vaultwarden-web/tree/secrets-manager) | The web vault, branch `secrets-manager` |
+| [vaultwarden-sm-tools](https://github.com/j551n-ncloud/vaultwarden-sm-tools) | These scripts, `vwsm` and the browser tests |
+| [vaultwarden-sm-ansible](https://github.com/j551n-ncloud/vaultwarden-sm-ansible) | The Ansible lookup plugin |
+
+The scripts expect the four folders next to each other in one folder.
+If a repository is in a different folder, set its variable to the path of this folder:
+
+| Variable | Repository | Used by |
+|---|---|---|
+| `SERVER_REPO` | `vaultwarden-sm` | All scripts and tests in this guide |
+| `WEB_VAULT_REPO` | `vaultwarden-web` | `check.sh`, `build.sh`, `update.sh` |
+| `ANSIBLE_REPO` | `vaultwarden-sm-ansible` | `check.sh` |
+
+A relative path starts at the folder `vaultwarden-sm-tools`.
+For `there-and-back.mjs` and `databases.mjs`, use a full path.
+
 ## Files
+
+All files are in the folder `release`.
 
 | File | Task |
 |---|---|
@@ -31,17 +54,17 @@ An error in the code can give an attacker access to your passwords.
 ## Prepare your computer
 
 1. Install Docker, Rust, Ansible and Node.js. The file `.nvmrc` of the web vault contains the version of Node.js.
-2. Put the repositories `vaultwarden-sm` and `vaultwarden-web` into the same folder.
-3. Open the folder `vaultwarden-web`.
-4. Run `npm ci`.
-5. Install the browser for the tests. The file `tools/web-vault-tests/README.md` tells you how.
-
-If the web vault is in a different folder, set `WEB_VAULT_REPO` to this folder.
+2. Put the four repositories into the same folder.
+3. Set the default Rust version to the version in the file `rust-toolchain.toml` of `vaultwarden-sm`.
+   `vwsm` uses the default version.
+4. Open the folder `vaultwarden-web`.
+5. Run `npm ci`.
+6. Install the browser for the tests. The [guide of the browser tests](../web-vault-tests/README.md) tells you how.
 
 ## Test
 
-1. Open the folder `vaultwarden-sm`.
-2. Run `tools/release/check.sh`.
+1. Open the folder `vaultwarden-sm-tools`.
+2. Run `release/check.sh`.
 
 The script writes one line for each test. The last line must be `All checks passed`.
 If a test fails, the line shows the file with the details.
@@ -50,27 +73,27 @@ To run only some of the tests, add their names: `server`, `vwsm`, `ansible`, `we
 
 ## Build our image
 
-1. Commit your changes in the two repositories. The script stops if there are changes without a commit.
-2. Run `tools/release/build.sh`.
+1. Commit your changes in `vaultwarden-sm` and `vaultwarden-web`. The script stops if there are changes without a commit.
+2. In the folder `vaultwarden-sm-tools`, run `release/build.sh`.
 
 The last line is the name of the image, for example `vaultwarden-sm:1.38.0-1a2b3c4d-5e6f7a8b`.
-The name contains the official version and the commits of the two repositories.
+The name contains the official version and the commits of the server and the web vault.
 
 The image is for servers with an Intel or AMD processor.
 For an ARM server, set `PLATFORM=linux/arm64` before you run the script.
 
 ### Test our image
 
-1. Build `vwsm`: run `cargo build` in the folder `tools/vwsm`.
-2. Set the image names and the path of `vwsm`:
+1. Build `vwsm`: run `cargo build` in the folder `vwsm`.
+2. In the folder `vaultwarden-sm-tools`, set the image names and the path of `vwsm`:
 
    ```sh
    export IMAGE=vaultwarden-sm:1.38.0-1a2b3c4d-5e6f7a8b
    export OFFICIAL=vaultwarden/server:1.38.0
-   export VWSM=$PWD/tools/vwsm/target/debug/vwsm
+   export VWSM=$PWD/vwsm/target/debug/vwsm
    ```
 
-3. Run `node --test tools/release/there-and-back.mjs`.
+3. Run `node --test release/there-and-back.mjs`.
 4. If you use MySQL, MariaDB or PostgreSQL, get the database images:
 
    ```sh
@@ -79,7 +102,7 @@ For an ARM server, set `PLATFORM=linux/arm64` before you run the script.
    docker pull postgres:17
    ```
 
-5. Run `node --test tools/release/databases.mjs`. This test uses the ports 8361 to 8363 of your computer.
+5. Run `node --test release/databases.mjs`. This test uses the ports 8361 to 8363 of your computer.
 
 These tests make their own data. They do not use the data of your server.
 
@@ -185,7 +208,7 @@ CAUTION: These steps delete all secrets permanently.
 
 1. Stop Vaultwarden: `docker compose stop`.
 2. Copy the data folder: `cp -a data "data-$(date +%F-%H%M)"`.
-3. Copy the file `migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql` to the server.
+3. Copy the file `migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql` of `vaultwarden-sm` to the server.
 4. Run this command on the server. If one part fails, the database does not change.
 
    ```sh
@@ -212,16 +235,16 @@ Do this each time Vaultwarden publishes a new version. A new version can contain
 Until you do this, your server uses the old code.
 
 1. Subscribe to the releases of Vaultwarden on GitHub. You then get a message for each new version.
-2. Commit your changes in the two repositories.
-3. Run `tools/release/update.sh 1.39.0`. Use the number of the new version.
+2. Commit your changes in `vaultwarden-sm` and `vaultwarden-web`.
+3. In the folder `vaultwarden-sm-tools`, run `release/update.sh 1.39.0`. Use the number of the new version.
 4. If the script finds a conflict, solve it, run `git rebase --continue` and start the script again.
-   This fork has its own `README.md`. If the conflict is in this file, keep our file:
+   The repository `vaultwarden-sm` has its own `README.md`. If the conflict is in this file, keep our file:
    run `git checkout --theirs README.md` and `git add README.md`.
-5. Run `tools/release/check.sh`.
+5. Run `release/check.sh`.
 6. Build our image and test it.
 7. Install our image. Make a new backup before you start it.
 
-To cancel the update, do these steps in each of the two repositories:
+To cancel the update, do these steps in `vaultwarden-sm` and in `vaultwarden-web`:
 
 1. If a rebase is in progress, run `git rebase --abort`.
 2. If the tag `before-1.39.0` exists, run `git reset --hard before-1.39.0`.

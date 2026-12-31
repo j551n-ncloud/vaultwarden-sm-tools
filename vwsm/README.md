@@ -1,6 +1,6 @@
 # vwsm
 
-`vwsm` is a command line tool for the Secrets Manager API of this Vaultwarden fork.
+`vwsm` is a command line tool for the Secrets Manager API of [this Vaultwarden fork](https://github.com/j551n-ncloud/vaultwarden-sm/tree/secrets-manager).
 It encrypts and decrypts all names and values on your computer. The server only stores encrypted data.
 
 Status: proof of concept. Do not store real secrets with it.
@@ -32,7 +32,7 @@ Status: proof of concept. Do not store real secrets with it.
 ## Setup
 
 1. Install Rust.
-2. Open the folder `tools/vwsm`.
+2. Clone [vaultwarden-sm-tools](https://github.com/j551n-ncloud/vaultwarden-sm-tools) and open its folder `vwsm`.
 3. Run `cargo build --release`.
 4. Copy `target/release/vwsm` to a folder in your `PATH`.
 5. Set the address of the server: `export VWSM_SERVER=https://vault.example.com`.
@@ -250,7 +250,7 @@ To change a value, the tool reads the secret first. The server records this as a
 The second command prints one JSON object. Each key is the ID of a secret.
 If the tool cannot read one of the secrets, it prints no values.
 
-For Ansible, use the [lookup plugin](../ansible/README.md).
+For Ansible, use the [lookup plugin](https://github.com/j551n-ncloud/vaultwarden-sm-ansible).
 
 ### Run a command with secrets
 

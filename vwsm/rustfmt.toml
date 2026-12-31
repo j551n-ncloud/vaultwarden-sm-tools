@@ -1,0 +1,5 @@
+# As Vaultwarden has it. The code is formatted this way.
+edition = "2024"
+max_width = 120
+newline_style = "Unix"
+use_small_heuristics = "Off"

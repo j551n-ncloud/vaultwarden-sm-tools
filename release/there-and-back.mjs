@@ -15,6 +15,8 @@ for (const name of ["IMAGE", "OFFICIAL"]) {
 const { IMAGE: ours, OFFICIAL: official, PORT: port = "8389", PLATFORM: platform = "linux/amd64" } = process.env;
 const server = `http://127.0.0.1:${port}`;
 process.env.SM_SERVER = server;
+// The server repository, which is next to this one without the setting
+const serverRepo = process.env.SERVER_REPO || join(import.meta.dirname, "../../vaultwarden-sm");
 const { signUp } = await import("../web-vault-tests/helpers.mjs");
 
 const folder = mkdtempSync(join(tmpdir(), "there-and-back-"));
@@ -172,7 +174,7 @@ test("To our version and back again", async (t) => {
 
   await step("The tables of our version can be removed", async () => {
     const official = Object.entries(withoutMigration(rows()));
-    const file = join(import.meta.dirname, "../../migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql");
+    const file = join(serverRepo, "migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql");
     const store = new DatabaseSync(join(data, "db.sqlite3"));
     store.exec(readFileSync(file, "utf8"));
     store.exec("DELETE FROM __diesel_schema_migrations WHERE version = '20261231120000'");

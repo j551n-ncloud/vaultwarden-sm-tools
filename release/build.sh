@@ -2,8 +2,11 @@
 # Builds a Docker image with this Vaultwarden and our web vault, both as they are committed. See README.md.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+# The other repositories are next to this one, and a relative setting starts here
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 web=$(cd "${WEB_VAULT_REPO:-../vaultwarden-web}" && pwd)
+# Everything else happens in the server repository
+cd "${SERVER_REPO:-../vaultwarden-sm}"
 
 fail() {
   echo "$1" >&2

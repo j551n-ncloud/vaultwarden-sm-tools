@@ -7,7 +7,7 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
-# Its own workspace, so that Vaultwarden's Cargo.toml and Cargo.lock stay as upstream has them
+# Its own workspace, so that no Cargo.toml in a folder above takes it in
 [workspace]
 
 [dependencies]

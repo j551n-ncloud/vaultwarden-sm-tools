@@ -1,4 +1,4 @@
-// IMAGE=<ours> OFFICIAL=vaultwarden/server:1.38.0 node --test tools/release/databases.mjs
+// IMAGE=<ours> OFFICIAL=vaultwarden/server:1.38.0 node --test release/databases.mjs
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
@@ -14,7 +14,9 @@ for (const name of ["IMAGE", "OFFICIAL"]) {
   if (!process.env[name]) throw new Error(`Set ${name}, see README.md`);
 }
 const { IMAGE: ours, OFFICIAL: official } = process.env;
-const source = (file) => readFileSync(join(import.meta.dirname, "../..", file), "utf8");
+// The server repository, which is next to this one without the setting
+const serverRepo = process.env.SERVER_REPO || join(import.meta.dirname, "../../vaultwarden-sm");
+const source = (file) => readFileSync(join(serverRepo, file), "utf8");
 const migration = "20261231120000";
 const extra = ["secret_uuid", "project_uuid", "service_account_uuid"];
 const network = `vw-databases-${process.pid}-${randomUUID().slice(0, 8)}`;

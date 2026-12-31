@@ -6,6 +6,20 @@ Each run starts its own Vaultwarden with an empty data folder. The tests do not 
 The tests also run `vwsm`. They show that the web vault, the server and `vwsm` operate together.
 The encryption in `helpers.mjs` does not use code of the web vault. Thus the tests find errors in the encryption of the web vault.
 
+## Repositories
+
+The tests use these repositories. Put them next to each other in one folder.
+
+| Repository | Contents |
+|---|---|
+| [vaultwarden-sm](https://github.com/j551n-ncloud/vaultwarden-sm/tree/secrets-manager) | The server, branch `secrets-manager` |
+| [vaultwarden-web](https://github.com/j551n-ncloud/vaultwarden-web/tree/secrets-manager) | The web vault, branch `secrets-manager` |
+| [vaultwarden-sm-tools](https://github.com/j551n-ncloud/vaultwarden-sm-tools) | These tests and `vwsm` |
+| [vaultwarden-sm-ansible](https://github.com/j551n-ncloud/vaultwarden-sm-ansible) | The Ansible lookup plugin. The browser tests do not use it |
+
+The script `check.sh` finds them with the variables `SERVER_REPO`, `WEB_VAULT_REPO` and `ANSIBLE_REPO`.
+The [release guide](../release/README.md#repositories) tells you more.
+
 ## Prepare your computer
 
 You need Node.js 24 or newer and OpenSSL.
@@ -32,25 +46,25 @@ To use a different Chromium browser, set `CHROMIUM` to the path of its program f
 
 ## Run the tests
 
-The script `tools/release/check.sh browser` builds all parts and runs all tests.
+The script `release/check.sh browser` builds all parts and runs all tests.
 
 To run the tests without this script, do these steps:
 
 1. Build the server: run `cargo build --features sqlite` in the folder `vaultwarden-sm`.
-2. Build `vwsm`: run `cargo build` in the folder `tools/vwsm`.
+2. Build `vwsm`: run `cargo build` in the folder `vwsm`.
 3. Build the web vault: run `npm run dist:oss:selfhost` in the folder `vaultwarden-web/apps/web`.
-4. Open the folder `vaultwarden-sm`.
+4. Open the folder `vaultwarden-sm-tools`.
 5. Set the paths:
 
    ```sh
-   export VAULTWARDEN=$PWD/target/debug/vaultwarden
-   export VWSM=$PWD/tools/vwsm/target/debug/vwsm
+   export VAULTWARDEN=$PWD/../vaultwarden-sm/target/debug/vaultwarden
+   export VWSM=$PWD/vwsm/target/debug/vwsm
    export WEB_VAULT_FOLDER=$PWD/../vaultwarden-web/apps/web/build
    ```
 
-6. Run all tests: `node tools/web-vault-tests/run.mjs`.
+6. Run all tests: `node web-vault-tests/run.mjs`.
 
-To run only one file, add its path: `node tools/web-vault-tests/run.mjs tools/web-vault-tests/sync.test.mjs`.
+To run only one file, add its path: `node web-vault-tests/run.mjs web-vault-tests/sync.test.mjs`.
 
 | Setting | Meaning |
 |---|---|

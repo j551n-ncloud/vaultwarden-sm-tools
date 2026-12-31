@@ -2,12 +2,17 @@
 # Runs all tests of our parts, or only those of the named ones: server, vwsm, ansible, web, browser. See README.md.
 set -uo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.." || exit 1
-repo=$PWD
+# This repository has vwsm and the browser tests. The others are next to it, and a relative setting starts here.
+cd "$(dirname "${BASH_SOURCE[0]}")/.." || exit 1
+tools=$PWD
 web=$(cd "${WEB_VAULT_REPO:-../vaultwarden-web}" && pwd) || exit 1
+ansible_repo=${ANSIBLE_REPO:-../vaultwarden-sm-ansible}
+repo=$(cd "${SERVER_REPO:-../vaultwarden-sm}" && pwd) || exit 1
+# Cargo works on the server from here on
+cd "$repo" || exit 1
 parts=" ${*:-server vwsm ansible web browser} "
 server_target=${CARGO_TARGET_DIR:-$repo/target}
-vwsm_target=${CARGO_TARGET_DIR:-$repo/tools/vwsm/target}
+vwsm_target=${CARGO_TARGET_DIR:-$tools/vwsm/target}
 
 wants() { [[ $parts == *" $1 "* ]]; }
 
@@ -19,7 +24,7 @@ for part in $parts; do
 done
 if wants browser; then
   # They come last, so better find out now
-  : "${PLAYWRIGHT_CORE:?is missing, see tools/web-vault-tests/README.md}"
+  : "${PLAYWRIGHT_CORE:?is missing, see web-vault-tests/README.md}"
 fi
 logs=$(mktemp -d) || exit 1
 echo "Logs: $logs"
@@ -50,7 +55,7 @@ server() {
 }
 
 vwsm() {
-  cd "$repo/tools/vwsm" || return
+  cd "$tools/vwsm" || return
   check vwsm-format cargo fmt -- --check
   check vwsm-clippy cargo clippy --all-targets -- -D warnings
   check vwsm-tests cargo test --lib --bins
@@ -68,7 +73,7 @@ end_to_end() {
     "$server_target/debug/vaultwarden" >"$logs/server.log" 2>&1 &
   pid=$!
   if curl --silent --fail --retry 50 --retry-delay 1 --retry-connrefused --output /dev/null "http://127.0.0.1:$port/alive"; then
-    (cd "$repo/tools/vwsm" && VWSM_TEST_SERVER=http://127.0.0.1:$port cargo test --test e2e -- --include-ignored) || result=1
+    (cd "$tools/vwsm" && VWSM_TEST_SERVER=http://127.0.0.1:$port cargo test --test e2e -- --include-ignored) || result=1
   else
     echo "The server did not start, see $logs/server.log"
     result=1
@@ -82,7 +87,7 @@ end_to_end() {
 ansible() {
   local python
   python=$(head -1 "$(command -v ansible-playbook)" | cut -c3-)
-  cd "$repo/tools/ansible" || return
+  cd "$tools" && cd "$ansible_repo" || return
   ANSIBLE_HOME=$logs/ansible ANSIBLE_LOCAL_TEMP=$logs/ansible/tmp check ansible-tests "$python" -B -m unittest discover -s tests
 }
 
@@ -109,11 +114,11 @@ build_web_vault() { (cd "$web/apps/web" && npm run dist:oss:selfhost); }
 
 # Two servers at the same time, each with one half of the files
 browser() {
-  local files=("$repo"/tools/web-vault-tests/*.test.mjs) half part
+  local files=("$tools"/web-vault-tests/*.test.mjs) half part
   half=$(((${#files[@]} + 1) / 2))
   export VAULTWARDEN=$server_target/debug/vaultwarden VWSM=$vwsm_target/debug/vwsm WEB_VAULT_FOLDER=$web/apps/web/build
   for part in 1 2; do
-    PORT=839$((part + 2)) WORK=$logs/browser-$part check "browser-tests-$part" node "$repo/tools/web-vault-tests/run.mjs" \
+    PORT=839$((part + 2)) WORK=$logs/browser-$part check "browser-tests-$part" node "$tools/web-vault-tests/run.mjs" \
       --test-concurrency=3 "${files[@]:(part - 1) * half:half}" &
   done
   wait
@@ -125,7 +130,7 @@ part() {
   touch "$logs/failed"
   return 1
 }
-build_vwsm() { cd "$repo/tools/vwsm" && cargo build; }
+build_vwsm() { cd "$tools/vwsm" && cargo build; }
 
 # What needs much memory runs one after the other
 (

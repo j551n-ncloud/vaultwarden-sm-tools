@@ -2,8 +2,11 @@
 # Moves our commits to another official version of Vaultwarden and of the web vault it needs. See README.md.
 set -euo pipefail
 
-cd "$(dirname "${BASH_SOURCE[0]}")/../.."
+# The other repositories are next to this one, and a relative setting starts here
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 web=$(cd "${WEB_VAULT_REPO:-../vaultwarden-web}" && pwd)
+# Everything else happens in the server repository
+cd "${SERVER_REPO:-../vaultwarden-sm}"
 version=${1:?is missing, for example 1.39.0}
 
 fail() {
@@ -40,4 +43,4 @@ fetch "$web" "$web_tag" --depth=1
 move "$PWD" "$version" '[0-9]*'
 move "$web" "$web_tag" 'v*'
 (cd "$web" && npm ci)
-echo "Now run tools/release/check.sh"
+echo "Now run release/check.sh"
