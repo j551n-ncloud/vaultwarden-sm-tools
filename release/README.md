@@ -215,6 +215,8 @@ Until you do this, your server uses the old code.
 2. Commit your changes in the two repositories.
 3. Run `tools/release/update.sh 1.39.0`. Use the number of the new version.
 4. If the script finds a conflict, solve it, run `git rebase --continue` and start the script again.
+   This fork has its own `README.md`. If the conflict is in this file, keep our file:
+   run `git checkout --theirs README.md` and `git add README.md`.
 5. Run `tools/release/check.sh`.
 6. Build our image and test it.
 7. Install our image. Make a new backup before you start it.
