@@ -25,8 +25,9 @@ Status: proof of concept. Do not store real secrets with it.
 - The server needs `ORG_EVENTS_ENABLED=true` to record events.
 - The tool shows a maximum of 200 events.
 - A value can have a maximum of 26,191 bytes.
-- Each command does a new login. Each login counts against the login rate limit of the server.
+- Each login counts against the login rate limit of the server.
 - The default limit is 10 logins in sequence, and then one login each minute.
+- Each `admin` command does a new login. The other commands use a [saved session](#saved-session).
 - With two-factor login, each `admin` command counts as two logins. An email code counts as one more.
 
 ## Setup
@@ -138,6 +139,39 @@ Use `vwsm run` instead.
 
 The server refuses the change with error 409 if somebody changed the secret after that date.
 The tool only sends the parts that change. A new name does not change the value.
+
+## Saved session
+
+The server limits how often one address can log in.
+Thus `vwsm` saves the login of a machine account and uses it again until it expires, at most one hour later.
+`admin` commands save no login.
+
+Each access token has its own file. The name of the file is the ID of the token.
+
+| Condition | Folder of the file |
+|---|---|
+| `VWSM_STATE_DIR` is set. | `$VWSM_STATE_DIR` |
+| `XDG_STATE_HOME` is set. | `$XDG_STATE_HOME/vwsm` |
+| Other cases | `$HOME/.local/state/vwsm` |
+
+The file contains the bearer token of the server, its expiry time, the encrypted organization key and the server address.
+The tool encrypts the file with the key of the access token. The file is of no use without the access token.
+The file never contains the access token, a value or a name.
+
+The tool uses the file only if your user owns it and no other user can read it.
+If the tool cannot save the file, it prints a warning. The command succeeds, and the next command logs in again.
+
+To turn off the saved session, set `VWSM_STATE_DIR=none`.
+
+To end a saved session, revoke the access token: `vwsm admin revoke-token <machine> <token>`.
+The server then refuses the session, and the tool deletes the file.
+
+WARNING: A person who has your access token and your file can use the saved session.
+On a shared computer, do these steps:
+
+1. Use a separate user account for each person and each agent.
+2. Do not set `VWSM_STATE_DIR` to a folder that other users can write.
+3. If other people use your user account, set `VWSM_STATE_DIR=none`.
 
 ## Certificate expiry dates
 
@@ -298,7 +332,7 @@ CAUTION: The end-to-end tests create accounts on the server. Do not use a produc
 
 5. Run `VWSM_TEST_SERVER=http://127.0.0.1:8000 cargo test --test e2e -- --ignored`.
 
-The tests store their device ID in the `target` folder.
+The tests store their device ID and their saved sessions in the `target` folder.
 
 ## License
 

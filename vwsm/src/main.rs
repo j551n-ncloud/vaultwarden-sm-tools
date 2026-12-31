@@ -17,6 +17,7 @@ use vwsm::{
         format_expiry, get_value, list_projects, list_secrets, list_versions, restore_version,
     },
     names::{printable, select},
+    state,
     token::AccessToken,
     value,
 };
@@ -298,7 +299,7 @@ fn login_machine(server: &str) -> Result<MachineSession> {
         Err(std::env::VarError::NotUnicode(_)) => bail!("VWSM_ACCESS_TOKEN is not valid UTF-8"),
         Err(std::env::VarError::NotPresent) => bail!("VWSM_ACCESS_TOKEN is not set"),
     };
-    MachineSession::login(server, &token.parse::<AccessToken>()?)
+    MachineSession::resume(server, &token.parse::<AccessToken>()?, state::folder().as_deref(), warn)
 }
 
 fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {

@@ -23,7 +23,10 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
-    sync::{Barrier, LazyLock},
+    sync::{
+        Barrier, LazyLock,
+        mpsc::{self, Receiver},
+    },
 };
 
 use anyhow::Result;
@@ -117,8 +120,28 @@ fn assert_status<T>(result: Result<T>, status: &str) {
     assert!(error.contains(&format!(": {status} ")), "Expected {status}: {error}");
 }
 
+/// A home folder of the tests, so that no session is saved in the real one.
+fn test_home(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_TARGET_TMPDIR")).join(name)
+}
+
+/// `program` with this home folder for the vwsm in it, and without the settings which would lead elsewhere.
+fn at_home(program: &str, home: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.env("HOME", home).env_remove("XDG_STATE_HOME").env_remove("VWSM_STATE_DIR");
+    command
+}
+
+fn vwsm_command() -> Command {
+    at_home(env!("CARGO_BIN_EXE_vwsm"), &test_home("home"))
+}
+
 fn vwsm(token: &AccessToken, args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_vwsm"))
+    run_vwsm(vwsm_command(), token, args, stdin)
+}
+
+fn run_vwsm(mut command: Command, token: &AccessToken, args: &[&str], stdin: &str) -> Output {
+    let mut child = command
         .args(args)
         .env("VWSM_SERVER", server())
         .env("VWSM_ACCESS_TOKEN", token.to_string())
@@ -141,7 +164,7 @@ fn vwsm_admin(email: &str, args: &[&str]) -> Output {
 }
 
 fn vwsm_admin_with_code(email: &str, code: Option<&str>, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_vwsm"))
+    vwsm_command()
         .arg("admin")
         .args(args)
         .env("VWSM_SERVER", server())
@@ -1598,8 +1621,13 @@ fn certificate(not_after: &str) -> String {
 /// A server which logs a machine in and then gives these answers, in this order, once or for several commands. Returns
 /// its address and the token.
 fn fake_server(commands: Vec<Vec<(&'static str, Value)>>) -> (String, String) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (login, token) = fake_login();
+    let answers = commands.into_iter().flat_map(|answers| [vec![("200 OK", login.clone())], answers].concat());
+    (serve(answers.collect()).0, token)
+}
+
+/// The answer to a login, and the token it fits.
+fn fake_login() -> (Value, String) {
     let org_key = SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac);
     let seed = Seed::random();
     let (payload, _) = seed.wrap(&org_key).unwrap();
@@ -1610,28 +1638,162 @@ fn fake_server(commands: Vec<Vec<(&'static str, Value)>>) -> (String, String) {
     };
     let claims = data_encoding::BASE64URL_NOPAD.encode(json!({ "organization": "org" }).to_string().as_bytes());
     let login = json!({ "access_token": format!("x.{claims}.x"), "encrypted_payload": payload.to_string() });
+    (login, token.to_string())
+}
+
+/// Gives these answers, one for each request, and sends on what was asked: the first line and the authorization.
+fn serve(answers: Vec<(&'static str, Value)>) -> (String, Receiver<(String, String)>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let (asked, requests) = mpsc::channel();
     std::thread::spawn(move || {
-        let answers = commands.into_iter().flat_map(|answers| [vec![("200 OK", login.clone())], answers].concat());
         for (status, body) in answers {
             let mut stream = BufReader::new(listener.accept().unwrap().0);
-            let mut length = 0;
+            let (mut length, mut first, mut authorization) = (0, String::new(), String::new());
             loop {
                 let mut line = String::new();
                 stream.read_line(&mut line).unwrap();
                 if line.trim().is_empty() {
                     break;
                 }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length: ") {
+                if first.is_empty() {
+                    first = line.trim().to_owned();
+                }
+                let line = line.to_ascii_lowercase();
+                if let Some(value) = line.strip_prefix("content-length: ") {
                     length = value.trim().parse().unwrap();
+                }
+                if let Some(value) = line.strip_prefix("authorization: ") {
+                    authorization = value.trim().to_owned();
                 }
             }
             stream.read_exact(&mut vec![0; length]).unwrap();
+            // Nobody has to listen
+            let _ = asked.send((first, authorization));
             let body = body.to_string();
             let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}", body.len());
             stream.get_mut().write_all(format!("{head}\r\n\r\n{body}").as_bytes()).unwrap();
         }
     });
-    (address, token.to_string())
+    (address, requests)
+}
+
+#[test]
+fn a_refused_saved_session_is_replaced_once() {
+    let (mut login, token) = fake_login();
+    login["expires_in"] = 3600.into();
+    let mut second = login.clone();
+    second["access_token"] = format!("{}2", login["access_token"].as_str().unwrap()).into();
+    let secret = Uuid::new_v4().to_string();
+    let done = ("200 OK", json!({ "data": [{ "id": secret, "error": null }] }));
+    let refused = ("401 Unauthorized", json!({ "message": "Access token was revoked" }));
+    let (server, requests) = serve(vec![
+        ("200 OK", login.clone()),
+        done.clone(),
+        // The saved session is refused, so one login and the same request again
+        refused.clone(),
+        ("200 OK", second.clone()),
+        done.clone(),
+        // The new one was saved
+        done,
+        // Refused again: one login, one more try, and then that is the error
+        refused.clone(),
+        ("200 OK", second.clone()),
+        refused.clone(),
+        // The session of that login was saved, so without one the 401 of a fresh login is the error
+        ("200 OK", second.clone()),
+        refused,
+    ]);
+    let home = test_home(&Uuid::new_v4().to_string());
+    let delete = |state_dir: Option<&str>| {
+        at_home(env!("CARGO_BIN_EXE_vwsm"), &home)
+            .args(["secret", "delete", &secret])
+            .env("VWSM_SERVER", &server)
+            .env("VWSM_ACCESS_TOKEN", &token)
+            .envs(state_dir.map(|dir| ("VWSM_STATE_DIR", dir)))
+            .output()
+            .unwrap()
+    };
+    for _ in 0..3 {
+        assert_eq!(stdout(&delete(None)), "");
+    }
+    let error = "Error: /api/secrets/delete: 401 Access token was revoked\n";
+    for state_dir in [None, Some("none")] {
+        let output = delete(state_dir);
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), error);
+    }
+
+    let asked: Vec<_> = requests.try_iter().collect();
+    let bearer = |login: &Value| format!("bearer {}", login["access_token"].as_str().unwrap()).to_ascii_lowercase();
+    let (old, new) = (bearer(&login), bearer(&second));
+    let used: Vec<&str> = asked.iter().map(|(_, authorization)| authorization.as_str()).collect();
+    assert_eq!(used, ["", &old, &old, "", &new, &new, &new, "", &new, "", &new]);
+    assert_eq!(asked.iter().filter(|(line, _)| line.contains("/identity/")).count(), 4);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn the_login_is_saved_for_the_next_command() {
+    let (_, admin) = sign_up("sybil");
+    let org = &admin.orgs[0];
+    let project = admin.create_project(org, "infra").unwrap();
+    let secret = create_secret(&admin.client, org, Some(&project), "DB_PASSWORD", "value").unwrap();
+    let machine = admin.create_machine(org, "ci", &[(&project, false)]).unwrap();
+    let token = admin.create_token(org, &machine, "ci", None).unwrap();
+    let text = token.to_string();
+    let mut wrong: AccessToken = text.parse().unwrap();
+    wrong.client_secret = "x".repeat(30);
+
+    let home = test_home(&Uuid::new_v4().to_string());
+    let file = home.join(".local/state/vwsm").join(token.id.to_string());
+    let get = |token: &AccessToken, state_dir: Option<&str>| {
+        let mut command = at_home(env!("CARGO_BIN_EXE_vwsm"), &home);
+        command.envs(state_dir.map(|dir| ("VWSM_STATE_DIR", dir)));
+        run_vwsm(command, token, &["secret", "get", &secret], "")
+    };
+    let works = |token: &AccessToken| {
+        let output = get(token, None);
+        assert_eq!(stdout(&output), "value\n");
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "");
+    };
+    let refused = |output: Output| {
+        assert!(!output.status.success());
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(error, "Error: /identity/connect/token: 400 Invalid access token\n");
+    };
+    // The bearer token is a JWT, which always starts like this
+    let assert_sealed = || {
+        let saved = std::fs::read_to_string(&file).unwrap();
+        let (_, key) = text.split_once(':').unwrap();
+        for clear in ["eyJ", &text, &token.client_secret, key] {
+            assert!(!saved.contains(clear), "{saved}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        saved
+    };
+
+    works(&token);
+    let saved = assert_sealed();
+    // Only possible without a login
+    works(&wrong);
+    refused(get(&wrong, Some("none")));
+    assert_eq!(assert_sealed(), saved);
+
+    std::fs::write(&file, "damaged").unwrap();
+    works(&token);
+    assert_sealed();
+    works(&wrong);
+
+    admin.revoke_token(&machine, &token.id.to_string()).unwrap();
+    refused(get(&token, None));
+    assert!(!file.exists());
+    std::fs::remove_dir_all(home).unwrap();
 }
 
 #[cfg(unix)]
@@ -1639,7 +1801,7 @@ fn fake_server(commands: Vec<Vec<(&'static str, Value)>>) -> (String, String) {
 fn a_token_which_is_no_text_is_not_shown() {
     use std::os::unix::ffi::OsStringExt;
 
-    let output = Command::new(env!("CARGO_BIN_EXE_vwsm"))
+    let output = vwsm_command()
         .args(["secret", "list"])
         .env("VWSM_SERVER", "http://127.0.0.1:1")
         .env("VWSM_ACCESS_TOKEN", std::ffi::OsString::from_vec(b"0.PRIVATE-PART\xff".to_vec()))
@@ -1663,12 +1825,8 @@ fn what_the_server_sends_cannot_control_the_terminal() {
     ];
     for (args, answer) in cases {
         let (server, token) = fake_server(vec![vec![answer]]);
-        let output = Command::new(env!("CARGO_BIN_EXE_vwsm"))
-            .args(args)
-            .env("VWSM_SERVER", server)
-            .env("VWSM_ACCESS_TOKEN", token)
-            .output()
-            .unwrap();
+        let output =
+            vwsm_command().args(args).env("VWSM_SERVER", server).env("VWSM_ACCESS_TOKEN", token).output().unwrap();
         let printed = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
         assert!(printed.contains("[2JFAKE"), "{args:?}: {printed:?}");
         assert!(!printed.contains(['\x1b', '\r', '\u{202e}']), "{args:?}: {printed:?}");
@@ -1727,7 +1885,7 @@ fn several_lines_at_the_prompt_are_refused_and_never_reach_the_shell() {
             Vec::new()
         };
         let (server, token) = fake_server(vec![answers]);
-        let output = Command::new("python3")
+        let output = at_home("python3", &test_home("home"))
             .args(["-I", "-c", AT_A_TERMINAL, paste, env!("CARGO_BIN_EXE_vwsm"), &project])
             .env("VWSM_SERVER", server)
             .env("VWSM_ACCESS_TOKEN", token)

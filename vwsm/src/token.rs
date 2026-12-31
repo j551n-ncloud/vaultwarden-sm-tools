@@ -44,10 +44,14 @@ pub struct AccessToken {
 }
 
 impl AccessToken {
+    /// Only the holder of the token can make this one.
+    pub(crate) fn key(&self) -> SymmetricCryptoKey {
+        self.seed.key()
+    }
+
     pub fn unwrap_org_key(&self, encrypted_payload: &str) -> Result<SymmetricCryptoKey> {
         let payload: EncString = encrypted_payload.parse()?;
-        let payload: String =
-            payload.decrypt_with_key(&self.seed.key()).context("The token doesn't fit the payload")?;
+        let payload: String = payload.decrypt_with_key(&self.key()).context("The token doesn't fit the payload")?;
         let payload: Value = serde_json::from_str(&payload)?;
         let key = payload["encryptionKey"].as_str().ok_or_else(|| anyhow!("No key in the payload"))?;
         Ok(SymmetricCryptoKey::try_from(key.to_owned())?)

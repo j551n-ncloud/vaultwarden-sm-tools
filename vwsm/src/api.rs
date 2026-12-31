@@ -4,6 +4,8 @@ use std::{
     io::IsTerminal,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
+    path::Path,
+    sync::OnceLock,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -20,6 +22,7 @@ use uuid::Uuid;
 
 use crate::{
     certificate,
+    state::{Session, Store},
     token::{AccessToken, Seed},
 };
 
@@ -33,6 +36,17 @@ pub struct Client {
     agent: ureq::Agent,
     server: String,
     bearer: Option<String>,
+    /// Only if `bearer` is a saved one
+    saved: Option<Saved>,
+}
+
+/// What it takes to log in again if the server doesn't accept a saved session any more.
+struct Saved {
+    id: String,
+    client_secret: String,
+    store: Store,
+    /// The bearer of that login, which replaces the saved one
+    renewed: OnceLock<String>,
 }
 
 impl Client {
@@ -52,6 +66,7 @@ impl Client {
             agent: config.build().into(),
             server,
             bearer: None,
+            saved: None,
         })
     }
 
@@ -60,31 +75,76 @@ impl Client {
     }
 
     pub fn get_with(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
-        let mut request = self.agent.get(format!("{}{path}", self.server)).query_pairs(query.iter().copied());
-        if let Some(bearer) = &self.bearer {
-            request = request.header("Authorization", format!("Bearer {bearer}"));
-        }
-        parse(path, request.call()?)
+        self.call(path, |bearer| {
+            let mut request = self.agent.get(format!("{}{path}", self.server)).query_pairs(query.iter().copied());
+            if let Some(bearer) = bearer {
+                request = request.header("Authorization", format!("Bearer {bearer}"));
+            }
+            request.call()
+        })
     }
 
     pub fn post(&self, path: &str, body: &Value) -> Result<Value> {
-        self.send(self.agent.post(format!("{}{path}", self.server)), path, body)
+        self.send(|url| self.agent.post(url), path, body)
     }
 
     pub fn put(&self, path: &str, body: &Value) -> Result<Value> {
-        self.send(self.agent.put(format!("{}{path}", self.server)), path, body)
+        self.send(|url| self.agent.put(url), path, body)
     }
 
     fn send(
         &self,
-        mut request: ureq::RequestBuilder<ureq::typestate::WithBody>,
+        method: impl Fn(String) -> ureq::RequestBuilder<ureq::typestate::WithBody>,
         path: &str,
         body: &Value,
     ) -> Result<Value> {
-        if let Some(bearer) = &self.bearer {
-            request = request.header("Authorization", format!("Bearer {bearer}"));
+        self.call(path, |bearer| {
+            let mut request = method(format!("{}{path}", self.server));
+            if let Some(bearer) = bearer {
+                request = request.header("Authorization", format!("Bearer {bearer}"));
+            }
+            request.send_json(body)
+        })
+    }
+
+    /// Makes the request once more after a new login, but only if it was refused with a saved session: the token may be
+    /// revoked, the server restarted or the clock wrong. A 401 means that nothing was done.
+    fn call(
+        &self,
+        path: &str,
+        request: impl Fn(Option<&str>) -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+    ) -> Result<Value> {
+        let renewed = self.saved.as_ref().and_then(|saved| saved.renewed.get());
+        let mut response = request(renewed.or(self.bearer.as_ref()).map(String::as_str))?;
+        if response.status() == StatusCode::UNAUTHORIZED
+            && renewed.is_none()
+            && let Some(saved) = &self.saved
+        {
+            saved.store.remove();
+            let (session, expires_in) = self.machine_login(&saved.id, &saved.client_secret)?;
+            if let Some(expires_in) = expires_in {
+                saved.store.save(&session, expires_in);
+            }
+            response = request(Some(saved.renewed.get_or_init(|| session.bearer)))?;
         }
-        parse(path, request.send_json(body)?)
+        parse(path, response)
+    }
+
+    /// The session and for how many seconds it is valid, if the server says so.
+    fn machine_login(&self, id: &str, client_secret: &str) -> Result<(Session, Option<i64>)> {
+        let form = [
+            ("grant_type", "client_credentials"),
+            ("scope", "api.secrets"),
+            ("client_id", id),
+            ("client_secret", client_secret),
+        ];
+        let (status, json) = self.request_login(&form)?;
+        check_login(status, &json, &form)?;
+        let session = Session {
+            bearer: text(&json, "access_token")?.to_owned(),
+            encrypted_payload: text(&json, "encrypted_payload")?.to_owned(),
+        };
+        Ok((session, json["expires_in"].as_i64()))
     }
 
     fn request_login(&self, form: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
@@ -103,9 +163,7 @@ impl Client {
     }
 
     fn finish_login(&mut self, status: StatusCode, json: Value, form: &[(&str, &str)]) -> Result<Value> {
-        if !status.is_success() {
-            bail!("{LOGIN}: {} {}", status.as_u16(), login_error(status, &json, form))
-        }
+        check_login(status, &json, form)?;
         self.bearer = Some(text(&json, "access_token")?.to_owned());
         Ok(json)
     }
@@ -155,6 +213,13 @@ impl Client {
         };
         Ok(rpassword::prompt_password(prompt)?)
     }
+}
+
+fn check_login(status: StatusCode, json: &Value, form: &[(&str, &str)]) -> Result<()> {
+    if !status.is_success() {
+        bail!("{LOGIN}: {} {}", status.as_u16(), login_error(status, json, form))
+    }
+    Ok(())
 }
 
 /// Why the login was refused, as the server says it. That must not repeat a secret from the request, since it ends up on
@@ -640,27 +705,61 @@ pub struct MachineSession {
 
 impl MachineSession {
     pub fn login(server: &str, token: &AccessToken) -> Result<Self> {
-        let mut client = Client::new(server)?;
-        let login = client.login(&[
-            ("grant_type", "client_credentials"),
-            ("scope", "api.secrets"),
-            ("client_id", &token.id.to_string()),
-            ("client_secret", &token.client_secret),
-        ])?;
-        let key = token.unwrap_org_key(text(&login, "encrypted_payload")?)?;
+        Self::resume(server, token, None, |_| {})
+    }
 
-        let payload = text(&login, "access_token")?.split('.').nth(1).ok_or_else(|| anyhow!("Not a JWT"))?;
-        let claims: Value = serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes())?)?;
-        let id = text(&claims, "organization")?.to_owned();
+    /// With the session saved in `folder` if it can still be used, and otherwise with a login, which is saved there.
+    /// Without a folder, it always logs in. `warn` gets the line about a session which can't be saved.
+    pub fn resume(server: &str, token: &AccessToken, folder: Option<&Path>, warn: fn(&str)) -> Result<Self> {
+        let mut client = Client::new(server)?;
+        let (id, client_secret) = (token.id.to_string(), token.client_secret.clone());
+        let store = folder.map(|folder| Store::new(folder, token, &client.server, warn));
+
+        let usable = store.as_ref().and_then(|store| {
+            let session = store.load()?;
+            Some((machine_org(token, &session).ok()?, session.bearer))
+        });
+        if let Some((org, bearer)) = usable
+            && let Some(store) = store
+        {
+            client.bearer = Some(bearer);
+            client.saved = Some(Saved {
+                id,
+                client_secret,
+                store,
+                renewed: OnceLock::new(),
+            });
+            return Ok(Self {
+                client,
+                org,
+            });
+        }
+
+        let (session, expires_in) = client.machine_login(&id, &client_secret)?;
+        let org = machine_org(token, &session)?;
+        if let Some(store) = &store
+            && let Some(expires_in) = expires_in
+        {
+            store.save(&session, expires_in);
+        }
+        client.bearer = Some(session.bearer);
         Ok(Self {
             client,
-            org: Org {
-                id,
-                name: String::new(),
-                key,
-            },
+            org,
         })
     }
+}
+
+/// The organization of the machine account: its id is in the bearer token, its key in the payload.
+fn machine_org(token: &AccessToken, session: &Session) -> Result<Org> {
+    let key = token.unwrap_org_key(&session.encrypted_payload)?;
+    let payload = session.bearer.split('.').nth(1).ok_or_else(|| anyhow!("Not a JWT"))?;
+    let claims: Value = serde_json::from_slice(&data_encoding::BASE64URL_NOPAD.decode(payload.as_bytes())?)?;
+    Ok(Org {
+        id: text(&claims, "organization")?.to_owned(),
+        name: String::new(),
+        key,
+    })
 }
 
 pub struct Secret {
