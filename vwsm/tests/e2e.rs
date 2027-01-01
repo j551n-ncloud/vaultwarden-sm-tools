@@ -4,6 +4,7 @@
 //! ```text
 //! SIGNUPS_ALLOWED=true
 //! ORG_EVENTS_ENABLED=true
+//! ORG_GROUPS_ENABLED=true
 //! LOGIN_RATELIMIT_MAX_BURST=1000
 //! LOGIN_RATELIMIT_SECONDS=1
 //! UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000
@@ -14,6 +15,9 @@
 //! sign-up, and an invited member doesn't have to accept by mail.
 //!
 //! The tests which aren't ignored need no server, only `python3`: `cargo test --test e2e`.
+//!
+//! The tests with `person_access` in their name need a server which has access for members and groups. With an older
+//! one, add `--skip person_access`.
 //!
 //! With `VWSM_TEST_FOREIGN_ORG`, the id of an organization which is already on the server, it also checks that the new
 //! accounts can't reach that one.
@@ -405,10 +409,10 @@ fn machines_and_agents() {
     assert_eq!(visible(&reader), ["DB_PASSWORD", "API_TOKEN"]);
 }
 
-/// Invites a user as an Admin and confirms them, with `invited` run in between. Returns the id of the member.
-fn add_member(owner: &UserSession, org: &Org, email: &str, invited: impl FnOnce()) -> String {
+/// Invites a user with this role and confirms them, with `invited` run in between. Returns the id of the member.
+fn add_member(owner: &UserSession, org: &Org, email: &str, role: u8, invited: impl FnOnce()) -> String {
     let users = format!("/api/organizations/{}/users", org.id);
-    owner.client.post(&format!("{users}/invite"), &json!({ "emails": [email], "type": 1 })).unwrap();
+    owner.client.post(&format!("{users}/invite"), &json!({ "emails": [email], "type": role })).unwrap();
     invited();
     let members = owner.client.get(&users).unwrap();
     let member = members["data"].as_array().unwrap().iter().find(|member| member["email"] == email).unwrap();
@@ -759,7 +763,7 @@ fn a_former_admin_loses_access() {
 
     let users = format!("/api/organizations/{}/users", org.id);
     // Not confirmed yet
-    let member_id = add_member(&owner, org, &email, || {
+    let member_id = add_member(&owner, org, &email, 1, || {
         assert_status(get_secret(&invited.client, org, &secret), "404");
     });
 
@@ -1423,7 +1427,7 @@ fn a_secret_is_not_connected_to_another_organization() {
     let (email, admin) = sign_up("quinn");
     let (_, other) = sign_up("rosa");
     let (org, theirs) = (&admin.orgs[0], &other.orgs[0]);
-    add_member(&other, theirs, &email, || {});
+    add_member(&other, theirs, &email, 1, || {});
     // Again, since the organization key is loaded at login
     let admin = UserSession::login(&server(), &email, PASSWORD).unwrap();
     let org = admin.org(&org.id).unwrap();
@@ -1453,7 +1457,7 @@ fn a_personal_entry_only_counts_while_its_owner_is_an_admin() {
     let infra = owner.create_project(org, "infra").unwrap();
     let (_, token) = machine(&owner, org, &infra, false);
     let machine = MachineSession::login(&server(), &token).unwrap();
-    let member = add_member(&owner, org, &email, || {});
+    let member = add_member(&owner, org, &email, 1, || {});
     let secret = id(&create_secret(&owner.client, org, Some(&infra), "NAME", "value").unwrap());
 
     // The server can't read it, so any key does
@@ -1501,7 +1505,7 @@ fn a_personal_entry_only_counts_while_its_owner_is_an_admin() {
     admin.client.post(&format!("/api/organizations/{}/leave", org.id), &json!({})).unwrap();
     assert_connected(false);
     // Somebody who has left starts again without their connections
-    add_member(&owner, org, &email, || {});
+    add_member(&owner, org, &email, 1, || {});
     assert_connected(false);
 }
 
@@ -2297,4 +2301,57 @@ fn several_lines_at_the_prompt_are_refused_and_never_reach_the_shell() {
             assert!(shown.contains("Send it through stdin") && shown.contains("status 1"), "{shown:?}");
         }
     }
+}
+
+#[test]
+#[ignore = "needs a server with access for members and groups"]
+fn person_access_is_given_listed_and_taken() {
+    let (email, admin) = sign_up("gina");
+    let (member_email, _) = sign_up("hugo");
+    let org = &admin.orgs[0];
+    let project = admin.create_project(org, "infra").unwrap();
+    let secret = id(&create_secret(&admin.client, org, Some(&project), "DB_PASSWORD", "value").unwrap());
+    let member_id = add_member(&admin, org, &member_email, 2, || {});
+    let group = json!({ "name": "Ops", "accessAll": false, "collections": [], "users": [member_id] });
+    admin.client.post(&format!("/api/organizations/{}/groups", org.id), &group).unwrap();
+    let member = UserSession::login(&server(), &member_email, PASSWORD).unwrap();
+    let member_org = member.org(&org.id).unwrap();
+    assert_status(get_secret(&member.client, member_org, &secret), "404");
+
+    let run = |command: &str, rest: &[&str]| vwsm_admin(&email, &[&[command, &org.id, &project], rest].concat());
+    let listed = || stdout(&run("list-access", &[]));
+    assert_eq!(listed(), "");
+    // The email without case
+    assert_eq!(stdout(&run("give-access", &["--member", &member_email.to_uppercase()])), "");
+    assert_eq!(listed(), format!("member  {member_email}  read\n"));
+    assert_eq!(get_secret(&member.client, member_org, &secret).unwrap().value.as_deref(), Some("value"));
+    assert_status(edit_secret(&member.client, member_org, &secret, None, Some("x"), None), "404");
+
+    assert_eq!(stdout(&run("give-access", &["--group", "Ops", "--write"])), "");
+    assert_eq!(listed(), format!("member  {member_email}  read\ngroup  Ops  write\n"));
+    edit_secret(&member.client, member_org, &secret, None, Some("newer"), None).unwrap();
+
+    for who in [["--group", "Ops"], ["--member", member_email.as_str()]] {
+        // A second time there is nothing to take, which is fine
+        for _ in 0..2 {
+            assert_eq!(stdout(&run("remove-access", &who)), "");
+        }
+    }
+    assert_eq!(listed(), "");
+    assert_status(get_secret(&member.client, member_org, &secret), "404");
+
+    for who in [["--member", "nobody@example.com"], ["--group", "ops"]] {
+        for command in ["give-access", "remove-access"] {
+            let output = run(command, &who);
+            assert_eq!(output.status.code(), Some(1), "{command} {who:?}");
+        }
+    }
+    // Two groups with one name
+    let again = json!({ "name": "Ops", "accessAll": false, "collections": [], "users": [] });
+    admin.client.post(&format!("/api/organizations/{}/groups", org.id), &again).unwrap();
+    assert_eq!(run("give-access", &["--group", "Ops"]).status.code(), Some(1));
+    // A member can't give access
+    let output = vwsm_admin(&member_email, &["give-access", &org.id, &project, "--member", &member_email]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(listed(), "");
 }

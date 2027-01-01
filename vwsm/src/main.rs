@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use vwsm::{
     api::{
-        MAX_EVENTS, MachineSession, Org, SecretList, TakenOver, UserSession, Vault, create_connected_secret,
+        Grantee, MAX_EVENTS, MachineSession, Org, SecretList, TakenOver, UserSession, Vault, create_connected_secret,
         create_secret, delete_secret, edit_secret, format_expiry, get_value, list_projects, list_secrets,
         list_versions, restore_version,
     },
@@ -62,7 +62,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Manage projects, machine accounts and tokens, with the master password
+    /// Manage projects, access, machine accounts and tokens, with the master password
     Admin(AdminArgs),
 }
 
@@ -129,7 +129,7 @@ enum SecretCommand {
 
 #[derive(Args)]
 struct AdminArgs {
-    /// Email address of an Owner or Admin. The password comes from VWSM_PASSWORD or a prompt, and the code of a
+    /// Your email address. Most commands need an Owner or Admin. The password comes from VWSM_PASSWORD or a prompt, and the code of a
     /// two-factor login from VWSM_TOTP or a prompt
     #[arg(long, env = "VWSM_EMAIL")]
     email: String,
@@ -158,6 +158,28 @@ enum AdminCommand {
     },
     /// Delete a project. Its secrets stay, but no machine account reaches them any more
     DeleteProject {
+        project: Uuid,
+    },
+    /// Give a member or a group access to a project, or change it. Read only without --write
+    GiveAccess {
+        org: Uuid,
+        project: Uuid,
+        #[command(flatten)]
+        who: Who,
+        /// Allow writing too
+        #[arg(long)]
+        write: bool,
+    },
+    /// Take the access of a member or a group to a project away
+    RemoveAccess {
+        org: Uuid,
+        project: Uuid,
+        #[command(flatten)]
+        who: Who,
+    },
+    /// List the members and groups with access to a project
+    ListAccess {
+        org: Uuid,
         project: Uuid,
     },
     /// Create a secret, with the value from stdin or a prompt, and print its id
@@ -257,6 +279,27 @@ enum AdminCommand {
         machine: Uuid,
         token: Uuid,
     },
+}
+
+/// Exactly one of the two.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct Who {
+    /// Email address of a member of the organization
+    #[arg(long, value_name = "EMAIL")]
+    member: Option<String>,
+    /// Exact name of a group of the organization
+    #[arg(long, value_name = "NAME")]
+    group: Option<String>,
+}
+
+impl Who {
+    fn grantee(&self) -> Grantee<'_> {
+        match (&self.member, &self.group) {
+            (Some(email), _) => Grantee::Member(email),
+            (None, group) => Grantee::Group(group.as_deref().expect("clap asks for one of the two")),
+        }
+    }
 }
 
 /// Every line with something from the server goes through this one or [`warn`], which clean all of it: an id, a date or
@@ -522,6 +565,36 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
         AdminCommand::DeleteProject {
             project,
         } => session.delete_project(&project.to_string())?,
+        AdminCommand::GiveAccess {
+            org,
+            project,
+            who,
+            write,
+        } => {
+            let org = session.org(&org.to_string())?;
+            session.set_access(org, &project.to_string(), who.grantee(), Some(*write))?;
+        }
+        AdminCommand::RemoveAccess {
+            org,
+            project,
+            who,
+        } => {
+            let org = session.org(&org.to_string())?;
+            session.set_access(org, &project.to_string(), who.grantee(), None)?;
+        }
+        AdminCommand::ListAccess {
+            org,
+            project,
+        } => {
+            for entry in session.list_access(session.org(&org.to_string())?, &project.to_string())? {
+                let level = if entry.write {
+                    "write"
+                } else {
+                    "read"
+                };
+                out(&format!("{}  {}  {level}", entry.kind, entry.name));
+            }
+        }
         AdminCommand::CreateSecret {
             org,
             project,
@@ -985,6 +1058,22 @@ mod tests {
         );
         let unchecked = missing_access("P/a", &taken(&[], &[], &["c"])).unwrap();
         assert!(!unchecked.contains("Add it to"), "{unchecked}");
+    }
+
+    #[test]
+    fn access_is_for_exactly_one_member_or_group() {
+        let (org, project) = (Uuid::nil().to_string(), Uuid::nil().to_string());
+        let parse = |command: &str, who: &[&str]| {
+            let start = ["vwsm", "--server", "x", "admin", "--email", "a@b", command, &org, &project];
+            Cli::try_parse_from(start.into_iter().chain(who.iter().copied()))
+        };
+        for command in ["give-access", "remove-access"] {
+            assert!(parse(command, &["--member", "c@d"]).is_ok());
+            assert!(parse(command, &["--group", "Ops"]).is_ok());
+            for who in [&[][..], &["--member", "c@d", "--group", "Ops"]] {
+                assert_eq!(parse(command, who).err().unwrap().exit_code(), 2);
+            }
+        }
     }
 
     #[test]

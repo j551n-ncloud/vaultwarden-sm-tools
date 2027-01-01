@@ -2,6 +2,7 @@
 
 This repository has the tools for an unofficial fork of [Vaultwarden](https://github.com/dani-garcia/vaultwarden).
 The fork adds a Secrets Manager: a place for the secrets that programs use, for example API keys and database passwords.
+Owners and Admins manage it. They can give members and groups read access, or read and write access, to single projects.
 
 WARNING: This is a hobby project and a proof of concept.
 No independent expert has examined the security of the code.

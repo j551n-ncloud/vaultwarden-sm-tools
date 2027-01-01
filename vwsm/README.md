@@ -14,6 +14,9 @@ Status: proof of concept. Do not store real secrets with it.
 | Access token | The credential of a machine account |
 | Organization key | The key that encrypts all data of an organization |
 | Vault entry | A login or another item in the password vault |
+| Member | A person in an organization who is not an Owner or Admin |
+| Group | A set of members |
+| Access entry | Read access, or read and write access, to one project |
 | Connected secret | A secret that is connected to one value of a vault entry |
 
 ## Limits
@@ -21,7 +24,9 @@ Status: proof of concept. Do not store real secrets with it.
 - The server supports SQLite only.
 - The tool does not support accounts with V2 encryption.
 - Two-factor login supports an authenticator app and email codes. It does not support security keys, Duo or YubiKey.
-- The tool gives access only when it creates a machine account or a project. It never removes or changes access.
+- For a machine account, the tool gives access only when it creates the account or a project.
+- The tool never removes or changes the access of a machine account.
+- The tool cannot read secrets with the login of a person.
 - The server needs `ORG_EVENTS_ENABLED=true` to record events.
 - The tool shows a maximum of 200 events.
 - A value can have a maximum of 26,191 bytes.
@@ -43,6 +48,7 @@ The server address must use `https`. The tool accepts `http` only for `localhost
 ## Use as a person
 
 You must be an Owner or Admin of the organization.
+A member can only use some commands. See [Use as a member](#use-as-a-member).
 
 1. Set your email address: `export VWSM_EMAIL=you@example.com`.
 2. Show your organizations: `vwsm admin orgs`.
@@ -79,6 +85,76 @@ CAUTION: `vwsm admin empty-trash` deletes the secrets in the trash permanently. 
 The command deletes only the secrets that it shows. If a person changes one of these secrets before you confirm, the server refuses the request.
 The tool sends 500 secrets in each request.
 If a later request fails, the error shows how many secrets are deleted already.
+
+### Access for members and groups
+
+An Owner or Admin gives a member or a group access to one project.
+An Owner or Admin always has access to all projects. They do not need an access entry.
+The level of a member is the highest level of their own entry and the entries of their groups.
+Only confirmed members get access. A revoked member has no access.
+Group entries count only while the server has groups on (`ORG_GROUPS_ENABLED=true`).
+An access entry on `Apps` gives nothing on `Apps/grafana`. See [Projects inside projects](#projects-inside-projects).
+
+WARNING: Access to a project gives all values of its secrets.
+This includes values from vault entries that the person cannot see in the password vault.
+
+1. Find the ID of the project: `vwsm admin list-projects <org>`.
+2. Give read access to a member: `vwsm admin give-access <org> <project> --member ben@example.com`.
+3. Give read and write access to a group: `vwsm admin give-access <org> <project> --group Developers --write`.
+4. Show the entries of the project: `vwsm admin list-access <org> <project>`.
+
+Use exactly one of `--member` and `--group`.
+For `<org>` and `<project>`, use the ID.
+The tool ignores upper and lower case in an email address. It compares a group name exactly.
+
+`give-access` adds an entry or changes its level. Without `--write`, the level is read.
+Thus `give-access` without `--write` changes a write entry to read.
+`give-access` and `remove-access` print nothing.
+
+`list-access` prints one line for each entry. The members come first. Each part is in the order of the names.
+
+```text
+member  ben@example.com  read
+group  Developers  write
+```
+
+To take access away, do these steps:
+
+1. Run `vwsm admin remove-access <org> <project> --member ben@example.com`.
+2. Run `vwsm admin list-access <org> <project>`.
+3. Make sure that no group of the member has an entry.
+
+The command also succeeds if there is no such entry.
+
+CAUTION: A person who had access knows the values. Change the values that the person could read.
+
+The commands fail with exit code 1 in these cases:
+
+| Condition |
+|---|
+| The member or the group does not exist. |
+| Two groups have the name. |
+| You use `--group` and the server has groups off. |
+| The server refuses the request. |
+
+Wrong arguments give exit code 2.
+If a second person changes the entries at the same time, the tool reads them again and tries one more time.
+
+### Use as a member
+
+A member has access to the projects of their access entries only.
+A member cannot create, rename or delete projects.
+A member cannot give access. A member cannot connect secrets.
+
+| Command | What a member needs |
+|---|---|
+| `vwsm admin orgs` | Nothing |
+| `vwsm admin list-projects <org>` | The command shows only projects with access |
+| `vwsm admin create-secret <org> <project> <name>` | Write access to the project |
+| `vwsm admin trash <org>` | The command shows only secrets that the member can restore |
+| `vwsm admin restore <org> <secret>` | Write access to the project of the secret |
+
+A connected secret is read-only for a member, also with write access.
 
 ### Projects inside projects
 
@@ -486,6 +562,7 @@ A process of the same user can read the environment of the agent, which contains
    ```text
    SIGNUPS_ALLOWED=true
    ORG_EVENTS_ENABLED=true
+   ORG_GROUPS_ENABLED=true
    LOGIN_RATELIMIT_MAX_BURST=1000
    LOGIN_RATELIMIT_SECONDS=1
    UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000
@@ -498,6 +575,9 @@ A process of the same user can read the environment of the agent, which contains
 CAUTION: The end-to-end tests create accounts on the server. Do not use a production server.
 
 5. Run `VWSM_TEST_SERVER=http://127.0.0.1:8000 cargo test --test e2e -- --ignored`.
+
+The tests with `person_access` in their name need a server with access for members and groups.
+For an older server, add `--skip person_access` at the end of the command.
 
 The tests store their device ID and their saved sessions in the `target` folder.
 

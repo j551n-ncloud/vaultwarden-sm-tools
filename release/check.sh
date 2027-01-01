@@ -68,6 +68,7 @@ end_to_end() {
   mkdir "$folder" && cd "$folder" || return
   env -i PATH=/usr/bin:/bin HOME="$folder" DATA_FOLDER="$folder" ROCKET_ADDRESS=127.0.0.1 ROCKET_PORT=$port \
     DOMAIN=http://127.0.0.1:$port WEB_VAULT_ENABLED=false SIGNUPS_ALLOWED=true ORG_EVENTS_ENABLED=true \
+    ORG_GROUPS_ENABLED=true \
     LOGIN_RATELIMIT_MAX_BURST=1000 LOGIN_RATELIMIT_SECONDS=1 \
     UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
     "$server_target/debug/vaultwarden" >"$logs/server.log" 2>&1 &

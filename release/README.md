@@ -165,6 +165,9 @@ WARNING: An access token of a machine account contains the key of the organizati
 Create a separate organization for machines and AI agents.
 Do not keep passwords of persons in this organization.
 
+WARNING: A member who had access to a project knows its values.
+When you remove a member or their access, change these values.
+
 WARNING: The tokens of a machine account still work after an Owner or Admin leaves or loses the role.
 A token belongs to the machine account, not to the person. The key of the organization does not change.
 When an Owner or Admin leaves or loses the role, do these steps:
@@ -202,7 +205,7 @@ You can go back at any time. There are two ways.
 | | Way A: change only the image | Way B: restore the backup |
 |---|---|---|
 | Passwords and entries | You keep all changes | You lose all changes since the backup |
-| Secrets, projects and machine accounts | They stay in the database, but you cannot open them | You lose them |
+| Secrets, projects, machine accounts and access entries | They stay in the database, but you cannot open them | You lose them |
 | Programs that use `vwsm` | They get no secrets | They get no secrets |
 | If you use our image again later | The secrets are there again | You start again without secrets |
 
@@ -226,11 +229,17 @@ CAUTION: These steps delete all secrets permanently.
 
 1. Stop Vaultwarden: `docker compose stop`.
 2. Copy the data folder: `cp -a data "data-$(date +%F-%H%M)"`.
-3. Copy the file `migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql` of `vaultwarden-sm` to the server.
-4. Run this command on the server. If one part fails, the database does not change.
+3. Copy these files of `vaultwarden-sm` to the server, with these names:
+
+   | File in `migrations/sqlite` | Name on the server |
+   |---|---|
+   | `2027-01-01-120000_add_secrets_manager_person_access/down.sql` | `down-access.sql` |
+   | `2026-12-31-120000_add_secrets_manager/down.sql` | `down.sql` |
+
+4. Run this command on the server. It runs `down-access.sql` first. If one part fails, the database does not change.
 
    ```sh
-   (echo "BEGIN;"; cat down.sql; echo "DELETE FROM __diesel_schema_migrations WHERE version = '20261231120000'; COMMIT;") |
+   (echo "BEGIN;"; cat down-access.sql down.sql; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000'); COMMIT;") |
      sqlite3 -bail data/db.sqlite3
    ```
 

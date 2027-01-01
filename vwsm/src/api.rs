@@ -679,6 +679,102 @@ impl UserSession {
         }
     }
 
+    /// Id of the membership and email, of everybody in the organization.
+    fn members(&self, org: &Org) -> Result<Vec<(String, String)>> {
+        let list = self.client.get(&format!("/api/organizations/{}/users", org.id))?;
+        data(&list)?.iter().map(|m| Ok((text(m, "id")?.to_owned(), text(m, "email")?.to_owned()))).collect()
+    }
+
+    /// Id and name. The server knows these names. It answers none while groups are off.
+    fn groups(&self, org: &Org) -> Result<Vec<(String, String)>> {
+        let list = self.client.get(&format!("/api/organizations/{}/groups", org.id))?;
+        data(&list)?.iter().map(|g| Ok((text(g, "id")?.to_owned(), text(g, "name")?.to_owned()))).collect()
+    }
+
+    /// Emails are compared without case, group names exactly.
+    fn grantee_id(&self, org: &Org, grantee: Grantee) -> Result<String> {
+        let all = match grantee {
+            Grantee::Member(_) => self.members(org)?,
+            Grantee::Group(_) => self.groups(org)?,
+        };
+        let wanted = |other: &str| match grantee {
+            Grantee::Member(email) => other.to_lowercase() == email.to_lowercase(),
+            Grantee::Group(name) => other == name,
+        };
+        let mut found = all.into_iter().filter(|(_, other)| wanted(other));
+        match (found.next(), found.next(), grantee) {
+            (Some((id, _)), None, _) => Ok(id),
+            (Some(_), Some(_), Grantee::Group(name)) => bail!("More than one group has the name {name}"),
+            (Some(_), Some(_), Grantee::Member(email)) => bail!("More than one member has the email {email}"),
+            (None, _, Grantee::Member(email)) => bail!("There is no member {email} in the organization {}", org.id),
+            (None, _, Grantee::Group(name)) => {
+                bail!("There is no group {name} in the organization {}, or groups are off", org.id)
+            }
+        }
+    }
+
+    /// Gives a member or a group access to the project, or changes it. `None` takes it away. The other entries stay.
+    pub fn set_access(&self, org: &Org, project: &str, grantee: Grantee, write: Option<bool>) -> Result<()> {
+        self.check_in_org(org, "projects", project, "project")?;
+        let id = self.grantee_id(org, grantee)?;
+        let path = format!("/api/projects/{project}/granted-policies");
+        let mut again = true;
+        loop {
+            let mut access = ProjectAccess::from_json(&self.client.get(&path)?)?;
+            let entries = match grantee {
+                Grantee::Member(_) => &mut access.members,
+                Grantee::Group(_) => &mut access.groups,
+            };
+            let old = entries.iter().find(|(other, _)| *other == id).map(|&(_, write)| write);
+            // The server would change nothing either
+            if old == write {
+                return Ok(());
+            }
+            entries.retain(|(other, _)| *other != id);
+            entries.extend(write.map(|write| (id.clone(), write)));
+            // The server replaces all of it, so all of it goes back, and only if nobody changed it in between
+            let body = json!({
+                "userGrantedPolicyRequests": grants(&borrowed(&access.members)),
+                "groupGrantedPolicyRequests": grants(&borrowed(&access.groups)),
+                "lastKnownAccessVersion": access.version,
+            });
+            match self.client.put(&path, &body) {
+                Err(error) if again && is_conflict(&error) => again = false,
+                result => return result.map(|_| ()),
+            }
+        }
+    }
+
+    /// Who has access to the project: the members by email, then the groups by name.
+    pub fn list_access(&self, org: &Org, project: &str) -> Result<Vec<AccessEntry>> {
+        self.check_in_org(org, "projects", project, "project")?;
+        let access = ProjectAccess::from_json(&self.client.get(&format!("/api/projects/{project}/granted-policies"))?)?;
+        let named = |kind: &'static str, entries: Vec<(String, bool)>, all: Vec<(String, String)>| {
+            let mut named: Vec<_> = entries
+                .into_iter()
+                .map(|(id, write)| {
+                    // The id if it was added after the names were read
+                    let name = all.iter().find(|(other, _)| *other == id).map_or(&id, |(_, name)| name);
+                    AccessEntry {
+                        kind,
+                        name: name.clone(),
+                        write,
+                    }
+                })
+                .collect();
+            named.sort_by(|a, b| a.name.cmp(&b.name));
+            named
+        };
+        let mut all = Vec::new();
+        if !access.members.is_empty() {
+            all.extend(named("member", access.members, self.members(org)?));
+        }
+        if !access.groups.is_empty() {
+            all.extend(named("group", access.groups, self.groups(org)?));
+        }
+        Ok(all)
+    }
+
     pub fn create_token(
         &self,
         org: &Org,
@@ -791,6 +887,56 @@ impl UserSession {
 
 fn grants(projects: &[(&str, bool)]) -> Vec<Value> {
     projects.iter().map(|(id, write)| json!({ "grantedId": id, "read": true, "write": write })).collect()
+}
+
+fn borrowed(entries: &[(String, bool)]) -> Vec<(&str, bool)> {
+    entries.iter().map(|(id, write)| (id.as_str(), *write)).collect()
+}
+
+/// A member, by email, or a group, by name.
+#[derive(Clone, Copy)]
+pub enum Grantee<'a> {
+    Member(&'a str),
+    Group(&'a str),
+}
+
+/// One who has access to a project.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AccessEntry {
+    /// `member` or `group`
+    pub kind: &'static str,
+    /// Email of the member or name of the group
+    pub name: String,
+    pub write: bool,
+}
+
+/// The entries of a project: the id of the membership or group, and whether it allows writing.
+struct ProjectAccess {
+    members: Vec<(String, bool)>,
+    groups: Vec<(String, bool)>,
+    version: String,
+}
+
+impl ProjectAccess {
+    /// An entry which can't be read is an error: leaving it out would take it away at the next change.
+    fn from_json(access: &Value) -> Result<Self> {
+        let entries = |list: &str, id: &str| -> Result<Vec<(String, bool)>> {
+            access[list]
+                .as_array()
+                .ok_or_else(|| anyhow!("The answer has no {list}"))?
+                .iter()
+                .map(|entry| {
+                    let write = entry["write"].as_bool().ok_or_else(|| anyhow!("The answer has no write"))?;
+                    Ok((text(entry, id)?.to_owned(), write))
+                })
+                .collect()
+        };
+        Ok(Self {
+            members: entries("userGrantedPolicies", "organizationUserId")?,
+            groups: entries("groupGrantedPolicies", "groupId")?,
+            version: text(access, "accessVersion")?.to_owned(),
+        })
+    }
 }
 
 /// The id of each project of an access, with whether it allows writing. An entry which can't be read is an error:
@@ -1671,6 +1817,111 @@ mod tests {
             name: String::new(),
             key: SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::Aes256CbcHmac),
         }
+    }
+
+    fn user(server: Client) -> UserSession {
+        UserSession {
+            client: server,
+            orgs: Vec::new(),
+        }
+    }
+
+    fn entries(members: &[(&str, bool)], groups: &[(&str, bool)], version: &str) -> Value {
+        let list = |id: &str, all: &[(&str, bool)]| -> Vec<Value> {
+            all.iter().map(|(of, write)| json!({ id: of, "read": true, "write": write })).collect()
+        };
+        json!({
+            "userGrantedPolicies": list("organizationUserId", members),
+            "groupGrantedPolicies": list("groupId", groups),
+            "accessVersion": version,
+        })
+    }
+
+    #[test]
+    fn an_entry_is_changed_among_the_others_and_a_conflict_is_tried_once_more() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let members = json!({ "data": [{ "id": "m1", "email": "ben@example.com" }] });
+        let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
+        let (client, server) = answers(vec![
+            http("200 OK", "", &projects),
+            http("200 OK", "", &members),
+            http("200 OK", "", &entries(&[("m2", false)], &[("g", true)], "v1")),
+            conflict.clone(),
+            http("200 OK", "", &entries(&[("m1", false)], &[], "v2")),
+            http("200 OK", "", &entries(&[], &[], "v3")),
+        ]);
+        user(client).set_access(&org(), "p", Grantee::Member("Ben@Example.com"), Some(true)).unwrap();
+        let requests = server.join().unwrap();
+        let entry = |id: &str, write: bool| json!({ "grantedId": id, "read": true, "write": write });
+        assert_eq!(
+            requests[3].1,
+            json!({
+                "userGrantedPolicyRequests": [entry("m2", false), entry("m1", true)],
+                "groupGrantedPolicyRequests": [entry("g", true)],
+                "lastKnownAccessVersion": "v1",
+            })
+        );
+        assert_eq!(
+            requests[5].1,
+            json!({
+                "userGrantedPolicyRequests": [entry("m1", true)],
+                "groupGrantedPolicyRequests": [],
+                "lastKnownAccessVersion": "v2",
+            })
+        );
+
+        // A second conflict is the error
+        let access = http("200 OK", "", &entries(&[], &[], "v1"));
+        let (client, _server) = answers(vec![
+            http("200 OK", "", &projects),
+            http("200 OK", "", &members),
+            access.clone(),
+            conflict.clone(),
+            access,
+            conflict,
+        ]);
+        let error = user(client).set_access(&org(), "p", Grantee::Member("ben@example.com"), Some(false)).unwrap_err();
+        assert!(is_conflict(&error), "{error}");
+    }
+
+    #[test]
+    fn taking_away_what_is_not_there_changes_nothing() {
+        let (client, server) = ok(&[
+            json!({ "data": [{ "id": "p" }] }),
+            json!({ "data": [{ "id": "g", "name": "Ops" }] }),
+            entries(&[], &[], "v1"),
+        ]);
+        user(client).set_access(&org(), "p", Grantee::Group("Ops"), None).unwrap();
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_member_or_group_which_is_not_there_or_not_alone_is_an_error() {
+        let groups = json!({ "data": [{ "id": "1", "name": "Ops" }, { "id": "2", "name": "Ops" }] });
+        for (name, wanted) in [("Ops", "More than one group"), ("ops", "There is no group ops")] {
+            let (client, _server) = ok(std::slice::from_ref(&groups));
+            let error = user(client).grantee_id(&org(), Grantee::Group(name)).unwrap_err().to_string();
+            assert!(error.starts_with(wanted), "{error}");
+        }
+        let (client, _server) = ok(&[json!({ "data": [] })]);
+        let error = user(client).grantee_id(&org(), Grantee::Member("a@example.com")).unwrap_err().to_string();
+        assert!(error.starts_with("There is no member a@example.com"), "{error}");
+    }
+
+    #[test]
+    fn access_is_listed_with_members_first_and_each_part_by_name() {
+        let (client, _server) = ok(&[
+            json!({ "data": [{ "id": "p" }] }),
+            entries(&[("m1", false), ("m2", true)], &[("g", true)], "v1"),
+            json!({ "data": [{ "id": "m1", "email": "z@example.com" }, { "id": "m2", "email": "b@example.com" }] }),
+            json!({ "data": [{ "id": "g", "name": "Admins" }] }),
+        ]);
+        let listed = user(client).list_access(&org(), "p").unwrap();
+        let listed: Vec<_> = listed.iter().map(|e| (e.kind, e.name.as_str(), e.write)).collect();
+        assert_eq!(
+            listed,
+            [("member", "b@example.com", true), ("member", "z@example.com", false), ("group", "Admins", true)]
+        );
     }
 
     #[test]
