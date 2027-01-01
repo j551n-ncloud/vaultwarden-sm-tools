@@ -7,7 +7,22 @@ WARNING: This is a hobby project and a proof of concept.
 No independent expert has examined the security of the code.
 Do not use it for real passwords or real secrets.
 
+The [release guide](release/README.md) also tells you how to install the fork on a server.
+Use that part only if you decided to run the fork at your own risk.
+
 This project is not associated with Vaultwarden, Bitwarden or Bitwarden, Inc.
+One person maintains it. It is not from the Vaultwarden team or the Bitwarden team.
+
+The Secrets Manager operates only with SQLite. With MySQL, MariaDB or PostgreSQL, it is off.
+
+## Questions and problems
+
+Do not send questions or problems about this fork to Vaultwarden or Bitwarden.
+
+| Topic | Where |
+|---|---|
+| A question or an error | [Issues of this repository](https://github.com/j551n-ncloud/vaultwarden-sm-tools/issues) |
+| A security problem | [SECURITY.md](SECURITY.md) |
 
 ## Parts
 

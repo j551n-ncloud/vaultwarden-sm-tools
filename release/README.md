@@ -3,8 +3,13 @@
 This guide tells you how to use this fork on a server.
 You build one Docker image that contains this Vaultwarden and the web vault with the Secrets Manager.
 
-WARNING: This is a hobby project. No independent expert has examined the security of the code.
-An error in the code can give an attacker access to your passwords.
+WARNING: This is a hobby project and a proof of concept. No independent expert has examined the security of the code.
+Do not use it for real passwords or real secrets.
+This guide also tells you how to install it on a server that has data.
+Follow that part only if you decided to run this fork at your own risk.
+An error in the code can give an attacker access to your passwords, or can damage your data.
+
+The Secrets Manager operates only with SQLite. With MySQL, MariaDB or PostgreSQL, it is off.
 
 ## Terms
 
@@ -12,7 +17,8 @@ An error in the code can give an attacker access to your passwords.
 |---|---|
 | Official image | The image `vaultwarden/server` from Docker Hub |
 | Our image | The image that `build.sh` makes |
-| Data folder | The folder that the container uses as `/data`. It contains the database and the keys of the server |
+| Data folder | The folder that the container uses as `/data`. It contains the keys of the server. With SQLite, it usually also contains the database |
+| Database backup | A backup that you make with the tool of your database. You need it with MySQL, MariaDB and PostgreSQL, and if `DATABASE_URL` points out of the data folder |
 | Migration | A change to the structure of the database. Vaultwarden does it when it starts |
 | Event log | The list that shows who read or changed a secret |
 | Tag | The name of a version in Git, for example `1.38.0` |
@@ -44,7 +50,7 @@ All files are in the folder `release`.
 
 | File | Task |
 |---|---|
-| `check.sh` | Runs all tests |
+| `check.sh` | Runs the tests of the server, `vwsm`, the Ansible plugin and the web vault. It does not run `there-and-back.mjs` or `databases.mjs` |
 | `build.sh` | Builds our image |
 | `image-repo.sh` | Makes a folder with the server, the built web vault and one `Dockerfile`, for a pipeline that builds the image |
 | `there-and-back.mjs` | Tests the change from the official image to our image, and back |
@@ -126,7 +132,9 @@ These tests make their own data. They do not use the data of your server.
 
 ## Install our image
 
-CAUTION: The first start of our image changes the database. Make a backup before you start it.
+CAUTION: The first start of our image changes the database. Back up before you start it.
+With MySQL, MariaDB or PostgreSQL, a copy of the data folder does not contain the database.
+Make a database backup too.
 
 1. Copy the image to your server:
 
@@ -141,14 +149,16 @@ CAUTION: The first start of our image changes the database. Make a backup before
    cp -a data "data-$(date +%F-%H%M)"
    ```
 
-4. Write down the name of the copy and the name of the image that you used until now.
-5. Change `image` in the Compose file to the name of our image.
-6. Add `ORG_EVENTS_ENABLED: "true"` to `environment`. The file `compose.example.yml` shows an example.
-7. Start Vaultwarden: `docker compose up -d`.
-8. Read the log: `docker compose logs`. It must not contain `ERROR` or `panicked`.
-9. Log in to the web vault and open one of your entries.
-10. Create a secret and open it. Make sure that the event log shows this.
-11. Keep the copy of the data folder until you are sure that you do not go back.
+4. If your database is not in the data folder, make a database backup.
+   Use the tool of your database, for example `pg_dump`, `mysqldump` or `mariadb-dump`.
+5. Write down the names of your backups and the name of the image that you used until now.
+6. Change `image` in the Compose file to the name of our image.
+7. Add `ORG_EVENTS_ENABLED: "true"` to `environment`. The file `compose.example.yml` shows an example.
+8. Start Vaultwarden: `docker compose up -d`.
+9. Read the log: `docker compose logs`. It must not contain `ERROR` or `panicked`.
+10. Log in to the web vault and open one of your entries.
+11. With SQLite, create a secret and open it. Make sure that the event log shows this.
+12. Keep your backups until you are sure that you do not go back.
 
 If the data folder contains the file `config.json`, a person saved settings on the admin page.
 These settings replace the settings in the Compose file. Change them on the admin page.
@@ -216,11 +226,15 @@ An old version does not know the new structure of the database.
 1. Give your programs the values that they need in a different way. They cannot use `vwsm` after the next steps.
 2. Stop Vaultwarden: `docker compose stop`.
 3. Copy the data folder: `cp -a data "data-$(date +%F-%H%M)"`.
-4. Change `image` in the Compose file to the official image. Use the same version or a newer version.
-5. Start Vaultwarden: `docker compose up -d`.
-6. Log in to the web vault and open one of your entries.
+4. If your database is not in the data folder, make a database backup.
+5. Change `image` in the Compose file to the official image. Use the same version or a newer version.
+6. Start Vaultwarden: `docker compose up -d`.
+7. Log in to the web vault and open one of your entries.
 
-The official image ignores the tables of the Secrets Manager. You can remove them:
+With MySQL, MariaDB or PostgreSQL, there are no tables of the Secrets Manager.
+Our image only added three columns to the event table. The official image ignores them.
+
+With SQLite, the official image ignores the tables of the Secrets Manager. You can remove them.
 
 CAUTION: These steps delete all secrets permanently.
 
@@ -243,24 +257,41 @@ CAUTION: You lose all passwords that a person saved after the backup. Export you
 1. Stop Vaultwarden: `docker compose stop`.
 2. Move the data folder: `mv data "data-$(date +%F-%H%M)"`.
 3. Copy the backup from before the installation: `cp -a data-<date> data`.
-4. Change `image` in the Compose file to the image that you used at the time of the backup.
-5. Start Vaultwarden: `docker compose up -d`.
-6. Log in to the web vault and open one of your entries.
+4. If your database is not in the data folder, restore the database backup from the same time.
+   Restore it into an empty database. The data folder alone does not restore this database.
+5. Change `image` in the Compose file to the image that you used at the time of the backup.
+6. Start Vaultwarden: `docker compose up -d`.
+7. Log in to the web vault and open one of your entries.
 
 ## Update to a new official version
 
 Do this each time Vaultwarden publishes a new version. A new version can contain a correction of a security problem.
 Until you do this, your server uses the old code.
 
+`update.sh` gets the new version from the remote `origin` of `vaultwarden-sm` and `vaultwarden-web`.
+In a clone of the forks, `origin` is the fork. The forks do not get new official versions from this script.
+Before the first update, set `origin` to the official repositories.
+In the folder `vaultwarden-sm-tools`, run these commands one time:
+
+```sh
+git -C ../vaultwarden-sm remote rename origin fork
+git -C ../vaultwarden-sm remote add origin https://github.com/dani-garcia/vaultwarden.git
+git -C ../vaultwarden-web remote rename origin fork
+git -C ../vaultwarden-web remote add origin https://github.com/vaultwarden/vw_web_builds.git
+```
+
+Then do these steps:
+
 1. Subscribe to the releases of Vaultwarden on GitHub. You then get a message for each new version.
 2. Commit your changes in `vaultwarden-sm` and `vaultwarden-web`.
 3. In the folder `vaultwarden-sm-tools`, run `release/update.sh 1.39.0`. Use the number of the new version.
 4. If the script finds a conflict, solve it, run `git rebase --continue` and start the script again.
-   The repository `vaultwarden-sm` has its own `README.md`. If the conflict is in this file, keep our file:
-   run `git checkout --theirs README.md` and `git add README.md`.
+   The two forks have their own `README.md` and `SECURITY.md`. If the conflict is in one of these files, keep our file:
+   run `git checkout --theirs <file>` and `git add <file>`.
+   The fork `vaultwarden-sm` removed `.github/FUNDING.yml`. If the conflict is in this file, run `git rm .github/FUNDING.yml`.
 5. Run `release/check.sh`.
 6. Build our image and test it.
-7. Install our image. Make a new backup before you start it.
+7. Install our image. Make new backups before you start it.
 
 To cancel the update, do these steps in `vaultwarden-sm` and in `vaultwarden-web`:
 

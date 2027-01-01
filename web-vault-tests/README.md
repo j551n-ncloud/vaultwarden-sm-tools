@@ -22,7 +22,7 @@ The [release guide](../release/README.md#repositories) tells you more.
 
 ## Prepare your computer
 
-You need Node.js 24 or newer and OpenSSL.
+You need Node.js 24 or newer, OpenSSL and Rust.
 
 1. Install the program that controls the browser:
 
@@ -52,9 +52,10 @@ To run the tests without this script, do these steps:
 
 1. Build the server: run `cargo build --features sqlite` in the folder `vaultwarden-sm`.
 2. Build `vwsm`: run `cargo build` in the folder `vwsm`.
-3. Build the web vault: run `npm run dist:oss:selfhost` in the folder `vaultwarden-web/apps/web`.
-4. Open the folder `vaultwarden-sm-tools`.
-5. Set the paths:
+3. Install the packages of the web vault: run `npm ci` in the folder `vaultwarden-web`.
+4. Build the web vault: run `npm run dist:oss:selfhost` in the folder `vaultwarden-web/apps/web`.
+5. Open the folder `vaultwarden-sm-tools`.
+6. Set the paths:
 
    ```sh
    export VAULTWARDEN=$PWD/../vaultwarden-sm/target/debug/vaultwarden
@@ -62,7 +63,7 @@ To run the tests without this script, do these steps:
    export WEB_VAULT_FOLDER=$PWD/../vaultwarden-web/apps/web/build
    ```
 
-6. Run all tests: `node web-vault-tests/run.mjs`.
+7. Run all tests: `node web-vault-tests/run.mjs`.
 
 To run only one file, add its path: `node web-vault-tests/run.mjs web-vault-tests/sync.test.mjs`.
 
