@@ -236,10 +236,11 @@ CAUTION: These steps delete all secrets permanently.
    | `2027-01-01-120000_add_secrets_manager_person_access/down.sql` | `down-access.sql` |
    | `2026-12-31-120000_add_secrets_manager/down.sql` | `down.sql` |
 
-4. Run this command on the server. It runs `down-access.sql` first. If one part fails, the database does not change.
+4. Run this command on the server. It runs `down-access.sql` first. If a file is missing or empty, or a statement fails, the database does not change.
 
    ```sh
-   (echo "BEGIN;"; cat down-access.sql down.sql; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000'); COMMIT;") |
+   test -s down-access.sql && test -s down.sql && sql="$(cat down-access.sql down.sql)" &&
+     printf 'BEGIN;\n%s\n%s\n' "$sql" "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000'); COMMIT;" |
      sqlite3 -bail data/db.sqlite3
    ```
 

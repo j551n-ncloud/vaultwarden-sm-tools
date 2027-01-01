@@ -46,11 +46,15 @@ async function start(image) {
   }
 }
 
-function stop() {
+/** `denied` is how many reads of a secret the server must have refused, which it logs as errors. */
+function stop({ denied = 0 } = {}) {
   docker("stop", container);
   const log = execFileSync("sh", ["-c", `docker logs ${container} 2>&1`], { encoding: "utf8" });
   docker("rm", container);
-  assert.doesNotMatch(log, /panicked|\[ERROR\]/, log);
+  const lines = log.split("\n");
+  const others = lines.filter((line) => !/\[ERROR\] Resource not found\.+ No access to the secret/.test(line));
+  assert.doesNotMatch(others.join("\n"), /panicked|\[ERROR\]/, log);
+  assert.equal(lines.length - others.length, denied, log);
 }
 
 after(() => {
@@ -133,7 +137,7 @@ async function useSecrets(org, entry) {
 test("To our version and back again", async (t) => {
   let backup, before, homelab, deleted, account, database, mail, trash, secrets;
   // Members of homelab, their groups, and for each one a project of its own with one secret
-  let ben, cara, dan, erin, fred, leaves, stays;
+  let ben, cara, dan, erin, fred, leaves, stays, gone, goneOwner;
   const own = {};
   // Each step needs what the ones before it have done
   let failed = false;
@@ -187,7 +191,8 @@ test("To our version and back again", async (t) => {
     // Deleting the organization has to take these with it
     const [{ id: ownerId }] = (await account.get(`api/organizations/${deleted.id}/users`)).data;
     const [{ id: projectId }] = (await account.get(`api/organizations/${deleted.id}/projects`)).data;
-    await deleted.setAccess(projectId, { members: { [ownerId]: "read" }, groups: { [await deleted.createGroup("Gone")]: "read" } });
+    [goneOwner, gone] = [ownerId, await deleted.createGroup("Gone")];
+    await deleted.setAccess(projectId, { members: { [goneOwner]: "read" }, groups: { [gone]: "read" } });
     // So that "nothing" afterwards means something
     for (const [member, name] of [[ben, "ben"], [cara, "cara"], [dan, "dan"], [erin, "erin"], [fred, "fred"]]) {
       assert.deepEqual(await sees(member, [own[name].secret]), { projects: [name], values: [`for ${name}`], secretsManager: true });
@@ -196,6 +201,8 @@ test("To our version and back again", async (t) => {
     assert.equal((await database.read()).password, "second");
     stop();
     rows();
+    // They are there, so that "gone" after the organization is deleted means something
+    assert.deepEqual(entries([goneOwner], [gone]), [1, 1]);
   });
 
   await step("Back on the official version, everything of the vault is there", async () => {
@@ -211,9 +218,13 @@ test("To our version and back again", async (t) => {
     await database.edit({ password: "third" });
     await account.call("DELETE", `api/organizations/${deleted.id}`, { masterPasswordHash: account.passwordHash });
     // The role of Dan changes and back, and the group which stays gets another name
-    await homelab.setRole(dan.id, 1);
-    await homelab.setRole(dan.id, 2);
+    // Each change is read back, otherwise a request which is ignored would pass
+    for (const type of [1, 2]) {
+      await homelab.setRole(dan.id, type);
+      assert.equal((await account.get(`api/organizations/${homelab.id}/users/${dan.id}`)).type, type);
+    }
     await homelab.editGroup(stays, { name: "Stays renamed" });
+    assert.equal((await account.get(`api/organizations/${homelab.id}/groups/${stays}/details`)).name, "Stays renamed");
     await homelab.removeMember(ben.id);
     await homelab.deleteGroup(leaves);
     await fred.account.post("api/accounts/delete", { masterPasswordHash: fred.account.passwordHash });
@@ -242,7 +253,8 @@ test("To our version and back again", async (t) => {
       const { members, groups } = await homelab.access(own[name].project);
       assert.deepEqual([members, groups], [{}, {}], name);
     }
-    stop();
+    // Dan reads the one of Ben, and Ben and Cara their old ones
+    stop({ denied: 3 });
     rows();
     assert.deepEqual(entries([ben.id, fred.id], [leaves]), [0, 0]);
     assert.deepEqual(entries([dan.id], [stays]), [1, 1]);
@@ -272,6 +284,10 @@ test("To our version and back again", async (t) => {
       stop();
       rows();
     }
+    const tables = query("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('sm_user_access_policies', 'sm_group_access_policies') ORDER BY name");
+    assert.deepEqual(tables.map(({ name }) => name), ["sm_group_access_policies", "sm_user_access_policies"]);
+    const versions = query("SELECT version FROM __diesel_schema_migrations").map(({ version }) => version);
+    for (const [version] of MIGRATIONS) assert.ok(versions.includes(version), version);
   });
 
   await step("The backup brings back the state from before", async () => {
