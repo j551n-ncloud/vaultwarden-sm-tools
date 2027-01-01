@@ -48,6 +48,7 @@ All files are in the folder `release`.
 | `build.sh` | Builds our image |
 | `image-repo.sh` | Makes a folder with the server, the built web vault and one `Dockerfile`, for a pipeline that builds the image |
 | `there-and-back.mjs` | Tests the change from the official image to our image, and back |
+| `from-production.mjs` | Tests an update: data of the image in production, then our new image on it |
 | `databases.mjs` | Tests our image with MySQL, MariaDB and PostgreSQL |
 | `compose.example.yml` | Shows the settings for Docker Compose |
 | `update.sh` | Moves our commits to a new official version |
@@ -113,7 +114,9 @@ The script removes all other files with the name `Dockerfile` from the folder. S
 
 3. Run `node --test release/there-and-back.mjs`.
    If a step fails, read the message. It shows the unexpected lines and the path of the server log.
-4. If you use MySQL, MariaDB or PostgreSQL, get the database images:
+4. To test an update, set the name of the image that your server uses now: `export PRODUCTION=<image>`.
+5. Run `node --test release/from-production.mjs`. Set `PORT` if the port 8389 is in use.
+6. If you use MySQL, MariaDB or PostgreSQL, get the database images:
 
    ```sh
    docker pull mysql:8.4
@@ -121,7 +124,7 @@ The script removes all other files with the name `Dockerfile` from the folder. S
    docker pull postgres:17
    ```
 
-5. Run `node --test release/databases.mjs`. This test uses the ports 8361 to 8363 of your computer.
+7. Run `node --test release/databases.mjs`. This test uses the ports 8361 to 8363 of your computer.
 
 These tests make their own data. They do not use the data of your server.
 
@@ -148,8 +151,12 @@ CAUTION: The first start of our image changes the database. Make a backup before
 7. Start Vaultwarden: `docker compose up -d`.
 8. Read the log: `docker compose logs`. It must not contain `ERROR` or `panicked`.
 9. Log in to the web vault and open one of your entries.
-10. Create a secret and open it. Make sure that the event log shows this.
-11. Keep the copy of the data folder until you are sure that you do not go back.
+10. To use the Secrets Manager for the first time, open **Secrets Manager** as an Owner and switch it on.
+11. Create a secret and open it. Make sure that the event log shows this.
+12. Keep the copy of the data folder until you are sure that you do not go back.
+
+The Secrets Manager is off until an Owner switches it on for an organization.
+An update switches it on for each organization that already has a project, a secret or a machine account.
 
 If the data folder contains the file `config.json`, a person saved settings on the admin page.
 These settings replace the settings in the Compose file. Change them on the admin page.

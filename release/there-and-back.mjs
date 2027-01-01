@@ -54,8 +54,14 @@ async function start(image) {
 /** What the server logs when it refuses a read of a secret, as `get_secret` of the server words it. */
 const DENIED = /\[ERROR\] Resource not found\.\. Secret doesn't exist, or no access to it$/;
 
-/** `denied` is how many reads of a secret the server must have refused, which it logs as errors. */
-function stop({ denied = 0 } = {}) {
+/** What else the server logs when it refuses something for an organization which is off. */
+const OFF = /\[ERROR\] (Resource not found\.\. The Secrets Manager is off for the organization|Invalid access token\. Unknown client_id\. IP: [\da-f.:]+)$/;
+
+/**
+ * `denied` is how many reads of a secret the server must have refused, which it logs as errors. `off` is how many other
+ * refusals of an organization which is off.
+ */
+function stop({ denied = 0, off = 0 } = {}) {
   docker("stop", container);
   const log = execFileSync("sh", ["-c", `docker logs ${container} 2>&1`], { encoding: "utf8" });
   docker("rm", container);
@@ -64,10 +70,11 @@ function stop({ denied = 0 } = {}) {
   const lines = log.split("\n").map((line) => line.trimEnd());
   const errors = lines.filter((line) => /panicked|\[ERROR\]/.test(line));
   const expected = errors.filter((line) => DENIED.test(line));
-  const others = errors.filter((line) => !DENIED.test(line));
+  const others = errors.filter((line) => !DENIED.test(line) && !(off && OFF.test(line)));
   const where = `Log of run ${runs}, ${running}: ${file}`;
   assert.ok(others.length === 0, `The server logged errors which are not expected:\n${others.join("\n")}\n${where}`);
   const found = lines.filter((line) => DENIED.test(line) || /=> 404 /.test(line));
+  assert.equal(errors.filter((line) => OFF.test(line)).length, off, `Refusals for an organization which is off. ${where}`);
   assert.ok(
     expected.length === denied,
     `The server logged ${expected.length} refused reads of a secret, expected ${denied}. Refusals and 404 answers:\n${found.join("\n") || "none"}\n${where}`,
@@ -92,6 +99,18 @@ function copyOf(source) {
   data = mkdtempSync(join(folder, "data-"));
   cpSync(source, data, { recursive: true });
   return data;
+}
+
+/** All rows of the tables which only ours has. */
+function ourRows() {
+  copyOf(data);
+  const database = new DatabaseSync(join(data, "db.sqlite3"));
+  try {
+    const tables = database.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sm\\_%' ESCAPE '\\' ORDER BY name").all();
+    return Object.fromEntries(tables.map(({ name }) => [name, database.prepare(`SELECT * FROM "${name}"`).all().map((row) => JSON.stringify(row)).sort()]));
+  } finally {
+    database.close();
+  }
 }
 
 /** All rows of the tables which the official version has, without the columns which only ours has. */
@@ -158,6 +177,8 @@ async function useSecrets(org, entry) {
 
 test("To our version and back again", async (t) => {
   let backup, before, homelab, deleted, account, database, mail, trash, secrets;
+  // The organization which is switched off
+  let resting, restingEntry, kept;
   // Members of homelab, their groups, and for each one a project of its own with one secret
   let ben, cara, dan, erin, fred, leaves, stays, gone, goneOwner;
   const own = {};
@@ -172,8 +193,10 @@ test("To our version and back again", async (t) => {
 
   await step("Data of the official version, and a backup", async () => {
     await start(official);
-    account = await signUp("Anna", { orgs: ["Homelab", "Deleted later"] });
-    [homelab, deleted] = account.orgs;
+    // The official version has no switch
+    account = await signUp("Anna", { orgs: ["Homelab", "Deleted later", "Resting"], secretsManager: false });
+    [homelab, deleted, resting] = account.orgs;
+    restingEntry = await account.createEntry("Resting", { org: resting, username: "app", password: "resting" });
     // Confirmed Users. Fred deletes the own account later
     const members = [];
     for (const name of ["Ben", "Cara", "Dan", "Erin", "Fred"]) members.push(await homelab.addMember(name));
@@ -198,6 +221,12 @@ test("To our version and back again", async (t) => {
   await step("Ours can be used", async () => {
     await start(ours);
     await account.login();
+    // The organizations of the official version are off
+    for (const org of [homelab, deleted, resting]) {
+      assert.deepEqual(await org.secretsManagerSwitch(), { enabled: false });
+      await org.switchSecretsManager(true);
+    }
+    kept = await useSecrets(resting, restingEntry);
     secrets = await useSecrets(homelab, database);
     await homelab.connect(await homelab.createSecret(null, "OLD", "x"), trash);
     await useSecrets(deleted, await account.createEntry("Another", { org: deleted, password: "another" }));
@@ -225,6 +254,47 @@ test("To our version and back again", async (t) => {
     rows();
     // They are there, so that "gone" after the organization is deleted means something
     assert.deepEqual(entries([goneOwner], [gone]), [1, 1]);
+  });
+
+  await step("An organization which is off keeps its data, and the password manager works", async () => {
+    const read = () => vwsm(kept.token, ["secret", "get", kept.secret]);
+    await start(ours);
+    await account.login();
+    // First on, so that the refusals afterwards mean something
+    assert.equal(read(), "resting");
+    assert.deepEqual([await resting.projects(), await account.secretsManager(resting)], [["web"], true]);
+    const machines = await resting.machines();
+    await resting.switchSecretsManager(false);
+    stop();
+    const stored = ourRows();
+    for (const table of ["sm_projects", "sm_secrets", "sm_secret_links", "sm_service_accounts", "sm_access_tokens"]) {
+      assert.ok(stored[table].length > 0, table);
+    }
+    let password = "resting";
+    for (const image of [ours, official, ours]) {
+      await start(image);
+      await account.login();
+      if (image === ours) {
+        assert.equal(await account.secretsManager(resting), false);
+        for (const path of [`api/organizations/${resting.id}/projects`, `api/secrets/${kept.secret}`]) {
+          await assert.rejects(account.get(path), { status: 404 }, path);
+        }
+        assert.throws(read, /400 Invalid access token/);
+      }
+      assert.equal((await restingEntry.read()).password, password);
+      password = `${password}, changed`;
+      await restingEntry.edit({ password });
+      assert.equal((await restingEntry.read()).password, password);
+      stop(image === ours ? { denied: 1, off: 2 } : {});
+      assert.deepEqual(ourRows(), stored);
+      rows();
+    }
+    await start(ours);
+    await account.login();
+    await resting.switchSecretsManager(true);
+    assert.deepEqual([await resting.projects(), await resting.machines()], [["web"], machines]);
+    assert.equal(read(), password);
+    stop();
   });
 
   await step("Back on the official version, everything of the vault is there", async () => {
