@@ -1,20 +1,33 @@
 // Requests which run at the same time while rights change, many times each. Who wins is open. What is asserted is what
 // may never be true afterwards: above all, that nothing changes any more once the loss of a right has been answered.
+// Each loop also has to see both outcomes, otherwise it says nothing. That shows that both orders happened, not that the
+// requests overlapped inside the server: the rechecks inside its transactions are tested in the server itself.
 // Only the API, without a page. The server needs ORG_GROUPS_ENABLED.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { request as httpsRequest } from "node:https";
+import { join } from "node:path";
 import test from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
-import { SERVER, machineLogin, signUp } from "./helpers.mjs";
+import { SERVER, machineLogin, setting, signUp } from "./helpers.mjs";
 
 const alice = await signUp("Alice", { orgs: [] });
+/** What the server says when a write finds its token gone, `SM_TOKEN_GONE` there. */
+const TOKEN_GONE = "The access token was revoked or is expired";
 
 /** So that now the one and now the other comes first. */
 const soon = async (call, most = 20) => {
   await sleep(Math.random() * most);
   return call();
 };
+
+/** Fails unless each of these outcomes happened at least once. */
+function raced(outcomes, ...expected) {
+  for (const outcome of expected) {
+    assert.ok(outcomes[outcome] > 0, `The race never happened: no "${outcome}" in ${JSON.stringify(outcomes)}`);
+  }
+}
 
 /** 200, or the status of the refusal. Anything but the expected ones fails. */
 async function status(promise, ...refusals) {
@@ -27,16 +40,25 @@ async function status(promise, ...refusals) {
   }
 }
 
+/** What the server has logged so far, also for the files which run at the same time. */
+const serverLog = () => readFileSync(join(setting("SM_HOME"), "../server.log"), "utf8");
+
 /**
- * A request whose body is only half sent, so that the server has let its sender in and waits for the rest. `finish`
- * sends it and returns the status.
+ * A request whose body is only partly sent. The server reads the first 512 bytes of a body before it looks at the
+ * request at all, so the JSON gets spaces in front, and those are sent. Then the server checks who sends it and waits
+ * for the rest. It says nothing when that check is done, so this waits for the request in its log, and a little more.
+ * `finish` sends the rest and returns the status.
  */
 async function held(method, path, bearer, json) {
-  const body = Buffer.from(JSON.stringify(json));
+  const spaces = " ".repeat(1024);
+  const rest = Buffer.from(JSON.stringify(json));
+  const line = `${method} /${path}`;
+  const logged = () => serverLog().split(line).length;
+  const before = logged();
   const outgoing = httpsRequest(`${SERVER}/${path}`, {
     method,
     headers: {
-      Authorization: `Bearer ${bearer}`, "Content-Type": "application/json", "Content-Length": body.length,
+      Authorization: `Bearer ${bearer}`, "Content-Type": "application/json", "Content-Length": spaces.length + rest.length,
       "Bitwarden-Client-Version": "2026.10.0",
     },
   });
@@ -47,11 +69,15 @@ async function held(method, path, bearer, json) {
     });
     outgoing.on("error", reject);
   });
-  outgoing.write(body.subarray(0, body.length >> 1));
+  outgoing.write(spaces);
+  for (let i = 0; logged() === before; i++) {
+    assert.ok(i < 500, `The server did not log ${line}`);
+    await sleep(10);
+  }
   await sleep(200);
   return {
     finish: () => {
-      outgoing.end(body.subarray(body.length >> 1));
+      outgoing.end(rest);
       return answer;
     },
   };
@@ -103,9 +129,12 @@ test("a member moves a secret while the access is taken away and another one giv
     outcomes[`${victim} taken, move ${moved}`] = (outcomes[`${victim} taken, move ${moved}`] ?? 0) + 1;
   }
   context.diagnostic(JSON.stringify(outcomes));
+  raced(outcomes, ...["from", "to"].flatMap((victim) => [200, 404].map((answer) => `${victim} taken, move ${answer}`)));
 });
 
-test("a move which the server already received is refused if the access is taken before its body arrived", async () => {
+// For a person, the server only checks who it is before it reads the whole body, and the permission after that. So this is an
+// ordinary request after the access was taken away. The recheck inside the transaction is tested in the server.
+test("a move whose body arrives only after the access was taken away is refused", async () => {
   const { org, from, to, ben, id, reset } = await moving();
   for (const lost of [from, to]) {
     await reset("start");
@@ -140,6 +169,7 @@ test("two Admins replace the entries of a project from the same version: one win
     wins[answers[0] === 200 ? "Alice" : "Dora"]++;
   }
   context.diagnostic(JSON.stringify(wins));
+  raced(wins, "Alice", "Dora");
 });
 
 /** A machine account which may write in a project with one secret. */
@@ -195,20 +225,28 @@ test("a machine writes while its token is revoked: nothing changes once the revo
     assert.equal(await status(as.editSecret(id, { value: "late" }), 401), 401, `round ${i}`);
   }
   context.diagnostic(JSON.stringify(outcomes));
+  raced(outcomes, 200, 401);
 });
 
-test("a write of a machine which the server already received is refused if its token is revoked before its body arrived", async () => {
+// The token of a machine is checked when the request comes in, and again in the write. Only the second one can see a
+// revoke which comes in between, and the log says which of the two refused.
+test("a write of a machine which the server already let in is refused if its token is revoked before its body arrived", async () => {
   const { org, project, id, newToken, stored } = await writingMachine();
   for (const [method, path, json] of [
     ["PUT", `api/secrets/${id}`, { value: org.seal("after the revoke") }],
     ["POST", `api/organizations/${org.id}/secrets`, { key: org.seal("NEW"), value: org.seal("x"), note: org.seal(""), projectIds: [project] }],
   ]) {
     const { bearer, revoke } = await newToken();
+    const inTheWrite = () => serverLog().split(TOKEN_GONE).length;
     const write = await held(method, path, bearer, json);
     await revoke();
-    const before = await stored();
+    const [before, refused] = [await stored(), inTheWrite()];
     assert.equal(await write.finish(), 401, method);
     assert.deepEqual(await stored(), before, method);
+    for (let i = 0; inTheWrite() === refused; i++) {
+      assert.ok(i < 500, `${method}: not refused by the recheck in the write, so the race was not tested`);
+      await sleep(10);
+    }
   }
 });
 
@@ -252,4 +290,5 @@ test("a member reads a secret and its history while it moves to a project they d
     assert.equal(await status(ben.org.secretJson(id), 404), 404, round);
   }
   context.diagnostic(JSON.stringify(outcomes));
+  raced(outcomes, 200, 404);
 });
