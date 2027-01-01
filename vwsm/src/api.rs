@@ -691,8 +691,8 @@ impl UserSession {
         data(&list)?.iter().map(|g| Ok((text(g, "id")?.to_owned(), text(g, "name")?.to_owned()))).collect()
     }
 
-    /// Emails are compared without case, group names exactly.
-    fn grantee_id(&self, org: &Org, grantee: Grantee) -> Result<String> {
+    /// The id, and the name as the server has it. Emails are compared without case, group names exactly.
+    fn grantee_entry(&self, org: &Org, grantee: Grantee) -> Result<(String, String)> {
         let all = match grantee {
             Grantee::Member(_) => self.members(org)?,
             Grantee::Group(_) => self.groups(org)?,
@@ -703,7 +703,7 @@ impl UserSession {
         };
         let mut found = all.into_iter().filter(|(_, other)| wanted(other));
         match (found.next(), found.next(), grantee) {
-            (Some((id, _)), None, _) => Ok(id),
+            (Some(entry), None, _) => Ok(entry),
             (Some(_), Some(_), Grantee::Group(name)) => bail!("More than one group has the name {name}"),
             (Some(_), Some(_), Grantee::Member(email)) => bail!("More than one member has the email {email}"),
             (None, _, Grantee::Member(email)) => bail!("There is no member {email} in the organization {}", org.id),
@@ -715,6 +715,7 @@ impl UserSession {
 
     /// Gives a member or a group access to the project, or changes it. `None` takes it away. The other entries stay.
     pub fn set_access(&self, org: &Org, project: &str, grantee: Grantee, write: Option<bool>) -> Result<()> {
+        const CHANGED: &str = "The members or groups changed meanwhile, nothing was changed. Run the command again";
         self.check_in_org(org, "projects", project, "project")?;
         let path = format!("/api/projects/{project}/granted-policies");
         let mut first: Option<String> = None;
@@ -722,9 +723,14 @@ impl UserSession {
             let mut access = ProjectAccess::from_json(&self.client.get(&path)?)?;
             // Also before the second try: the name may belong to another one by now, and the one which had it before
             // must not get anything
-            let id = self.grantee_id(org, grantee)?;
+            let found = self.grantee_entry(org, grantee);
+            let (id, name) = if first.is_some() {
+                found.context(CHANGED)?
+            } else {
+                found?
+            };
             if first.as_ref().is_some_and(|first| *first != id) {
-                bail!("The members or groups changed meanwhile, nothing was changed. Run the command again");
+                bail!(CHANGED);
             }
             let entries = match grantee {
                 Grantee::Member(_) => &mut access.members,
@@ -737,14 +743,14 @@ impl UserSession {
             }
             entries.retain(|(other, _)| *other != id);
             entries.extend(write.map(|write| (id.clone(), write)));
-            // The server replaces all of it, so all of it goes back, and only if nobody changed it in between
-            let body = json!({
-                "userGrantedPolicyRequests": grants(&borrowed(&access.members)),
-                "groupGrantedPolicyRequests": grants(&borrowed(&access.groups)),
-                "lastKnownAccessVersion": access.version,
-            });
-            match self.client.put(&path, &body) {
-                Err(error) if first.is_none() && is_conflict(&error) => first = Some(id),
+            // A removed entry is not sent, so there is no name to check for it
+            match self.client.put(&path, &access.request(&id, &name)) {
+                Err(error) if is_conflict(&error) => {
+                    if first.is_some() {
+                        return Err(error.context(CHANGED));
+                    }
+                    first = Some(id);
+                }
                 result => return result.map(|_| ()),
             }
         }
@@ -939,6 +945,24 @@ struct ProjectAccess {
 }
 
 impl ProjectAccess {
+    /// All entries, as the server replaces all of them, and only if nobody changed them since they were read. The one of
+    /// `id`, which is added or changed, also says which name it was chosen by: the server refuses it if that one has
+    /// another name by now. A rename alone does not change the version.
+    fn request(&self, id: &str, name: &str) -> Value {
+        let named = |entries: &[(String, bool)]| {
+            let mut all = grants(&borrowed(entries));
+            for entry in all.iter_mut().filter(|entry| entry["grantedId"] == id) {
+                entry["expectedName"] = name.into();
+            }
+            all
+        };
+        json!({
+            "userGrantedPolicyRequests": named(&self.members),
+            "groupGrantedPolicyRequests": named(&self.groups),
+            "lastKnownAccessVersion": self.version,
+        })
+    }
+
     /// An entry which can't be read is an error: leaving it out would take it away at the next change.
     fn from_json(access: &Value) -> Result<Self> {
         let entries = |list: &str, id: &str| -> Result<Vec<(String, bool)>> {
@@ -1361,6 +1385,35 @@ mod tests {
         assert!(check_bulk(&answer, "c").is_err());
         assert!(check_bulk(&json!({ "data": [] }), "a").is_err());
         assert!(check_bulk(&Value::Null, "a").is_err());
+    }
+
+    #[test]
+    fn only_the_added_or_changed_entry_is_sent_with_its_name() {
+        let access = ProjectAccess {
+            members: vec![("m1".into(), false), ("m2".into(), true)],
+            groups: vec![("g1".into(), true)],
+            version: "v".into(),
+        };
+        let body = access.request("g1", "Developers");
+        assert_eq!(
+            body,
+            json!({
+                "userGrantedPolicyRequests": [
+                    { "grantedId": "m1", "read": true, "write": false },
+                    { "grantedId": "m2", "read": true, "write": true },
+                ],
+                "groupGrantedPolicyRequests": [
+                    { "grantedId": "g1", "read": true, "write": true, "expectedName": "Developers" },
+                ],
+                "lastKnownAccessVersion": "v",
+            })
+        );
+        assert_eq!(
+            access.request("m2", "b@example.com")["userGrantedPolicyRequests"][1]["expectedName"],
+            "b@example.com"
+        );
+        // After a removal the entry is not there, so no name goes along
+        assert!(!access.request("gone", "x").to_string().contains("expectedName"));
     }
 
     #[test]
@@ -1875,10 +1928,12 @@ mod tests {
         user(client).set_access(&org(), "p", Grantee::Member("Ben@Example.com"), Some(true)).unwrap();
         let requests = server.join().unwrap();
         let entry = |id: &str, write: bool| json!({ "grantedId": id, "read": true, "write": write });
+        // The changed entry says its name as the server has it, the others say none
+        let named = |id: &str, write: bool| json!({ "grantedId": id, "read": true, "write": write, "expectedName": "ben@example.com" });
         assert_eq!(
             requests[3].1,
             json!({
-                "userGrantedPolicyRequests": [entry("m2", false), entry("m1", true)],
+                "userGrantedPolicyRequests": [entry("m2", false), named("m1", true)],
                 "groupGrantedPolicyRequests": [entry("g", true)],
                 "lastKnownAccessVersion": "v1",
             })
@@ -1886,7 +1941,7 @@ mod tests {
         assert_eq!(
             requests[6].1,
             json!({
-                "userGrantedPolicyRequests": [entry("m1", true)],
+                "userGrantedPolicyRequests": [named("m1", true)],
                 "groupGrantedPolicyRequests": [],
                 "lastKnownAccessVersion": "v2",
             })
@@ -1923,17 +1978,17 @@ mod tests {
         let groups = json!({ "data": [{ "id": "1", "name": "Ops" }, { "id": "2", "name": "Ops" }] });
         for (name, wanted) in [("Ops", "More than one group"), ("ops", "There is no group ops")] {
             let (client, _server) = ok(std::slice::from_ref(&groups));
-            let error = user(client).grantee_id(&org(), Grantee::Group(name)).unwrap_err().to_string();
+            let error = user(client).grantee_entry(&org(), Grantee::Group(name)).unwrap_err().to_string();
             assert!(error.starts_with(wanted), "{error}");
         }
         let (client, _server) = ok(&[json!({ "data": [] })]);
-        let error = user(client).grantee_id(&org(), Grantee::Member("a@example.com")).unwrap_err().to_string();
+        let error = user(client).grantee_entry(&org(), Grantee::Member("a@example.com")).unwrap_err().to_string();
         assert!(error.starts_with("There is no member a@example.com"), "{error}");
         // Emails are compared without case, so these two are one too many
         let members =
             json!({ "data": [{ "id": "1", "email": "Ben@example.com" }, { "id": "2", "email": "ben@example.com" }] });
         let (client, _server) = ok(&[members]);
-        let error = user(client).grantee_id(&org(), Grantee::Member("ben@example.com")).unwrap_err().to_string();
+        let error = user(client).grantee_entry(&org(), Grantee::Member("ben@example.com")).unwrap_err().to_string();
         assert!(error.starts_with("More than one member"), "{error}");
     }
 
@@ -1943,12 +1998,9 @@ mod tests {
         let access = http("200 OK", "", &entries(&[], &[], "v1"));
         let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
         // Renamed, with or without a new group which has the name now
-        for (after, wanted) in [
+        for (after, cause) in [
             (json!({ "data": [{ "id": "1", "name": "Contractors" }] }), "There is no group Ops"),
-            (
-                json!({ "data": [{ "id": "1", "name": "Contractors" }, { "id": "2", "name": "Ops" }] }),
-                "The members or groups changed",
-            ),
+            (json!({ "data": [{ "id": "1", "name": "Contractors" }, { "id": "2", "name": "Ops" }] }), ""),
         ] {
             let (client, server) = answers(vec![
                 http("200 OK", "", &projects),
@@ -1958,9 +2010,9 @@ mod tests {
                 access.clone(),
                 http("200 OK", "", &after),
             ]);
-            let error =
-                user(client).set_access(&org(), "p", Grantee::Group("Ops"), Some(true)).unwrap_err().to_string();
-            assert!(error.starts_with(wanted), "{error}");
+            let error = user(client).set_access(&org(), "p", Grantee::Group("Ops"), Some(true)).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.starts_with("The members or groups changed") && error.contains(cause), "{error}");
             // No second change was sent
             assert_eq!(server.join().unwrap().len(), 6);
         }

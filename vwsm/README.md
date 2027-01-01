@@ -139,8 +139,14 @@ The commands fail with exit code 1 in these cases:
 | The server refuses the request. |
 
 Wrong arguments give exit code 2.
+`give-access` also sends the email or the group name to the server.
+The server changes nothing if the member or group has a different one at that moment.
+
 If a second person changes the entries at the same time, the tool reads them again and tries one more time.
-It also reads the name again. The command stops if the name now means a different member or group.
+The tool does this also if the server refuses the name.
+The tool reads the name again. The command stops if the name now means a different member or group, or none.
+
+`remove-access` does not send the name. The tool can only find the name before it removes the entry.
 
 `list-access` shows characters that you cannot see as a code, for example `\u{200b}`. It shows `\` as `\\`.
 
