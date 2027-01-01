@@ -19,6 +19,11 @@ process.env.SM_SERVER = server;
 const serverRepo = process.env.SERVER_REPO || join(import.meta.dirname, "../../vaultwarden-sm");
 const { signUp } = await import("../web-vault-tests/helpers.mjs");
 
+// The migrations only ours has, the newest first, which is also the order to remove them in
+const MIGRATIONS = [
+  ["20270101120000", "2027-01-01-120000_add_secrets_manager_person_access"],
+  ["20261231120000", "2026-12-31-120000_add_secrets_manager"],
+];
 const folder = mkdtempSync(join(tmpdir(), "there-and-back-"));
 let data = join(folder, "data");
 mkdirSync(data);
@@ -27,7 +32,7 @@ const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", std
 
 async function start(image) {
   const settings = {
-    DOMAIN: server, SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
+    DOMAIN: server, SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
     UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
   };
   const env = Object.entries(settings).flatMap(([name, value]) => ["-e", `${name}=${value}`]);
@@ -83,7 +88,34 @@ function rows() {
 }
 
 function withoutMigration({ __diesel_schema_migrations: migrations, ...others }) {
-  return { ...others, migrations: migrations.filter((row) => !row.includes("20261231120000")).map((row) => JSON.parse(row).version) };
+  const official = migrations.map((row) => JSON.parse(row).version).filter((version) => MIGRATIONS.every(([ours]) => ours !== version));
+  return { ...others, migrations: official };
+}
+
+/** One query on a copy of the database, see `copyOf`. */
+function query(sql, ...values) {
+  copyOf(data);
+  const database = new DatabaseSync(join(data, "db.sqlite3"));
+  try {
+    return database.prepare(sql).all(...values).map((row) => ({ ...row }));
+  } finally {
+    database.close();
+  }
+}
+
+/** How many entries of members and of groups have one of these ids. */
+function entries(memberIds, groupIds) {
+  const count = (table, column, ids) =>
+    query(`SELECT count(*) AS n FROM ${table} WHERE ${column} IN (${ids.map(() => "?").join()})`, ...ids)[0].n;
+  return [count("sm_user_access_policies", "member_uuid", memberIds), count("sm_group_access_policies", "group_uuid", groupIds)];
+}
+
+/** What a member reads: the names of the projects, and the values of these secrets or the status which refused them. */
+async function sees(member, secretIds) {
+  await member.account.login();
+  const values = [];
+  for (const id of secretIds) values.push(await member.org.secret(id).then(({ value }) => value, (error) => error.status));
+  return { projects: await member.org.projects(), values, secretsManager: await member.account.secretsManager(member.org) };
 }
 
 const vwsm = (token, args, input = "") =>
@@ -99,7 +131,10 @@ async function useSecrets(org, entry) {
 }
 
 test("To our version and back again", async (t) => {
-  let backup, before, homelab, deleted, account, member, database, mail, trash, secrets;
+  let backup, before, homelab, deleted, account, database, mail, trash, secrets;
+  // Members of homelab, their groups, and for each one a project of its own with one secret
+  let ben, cara, dan, erin, fred, leaves, stays;
+  const own = {};
   // Each step needs what the ones before it have done
   let failed = false;
   const step = (name, run) =>
@@ -112,9 +147,13 @@ test("To our version and back again", async (t) => {
   await step("Data of the official version, and a backup", async () => {
     await start(official);
     account = await signUp("Anna", { orgs: ["Homelab", "Deleted later"] });
-    member = await signUp("Ben", { orgs: [] });
     [homelab, deleted] = account.orgs;
-    await account.invite(homelab, member, 2);
+    // Confirmed Users. Fred deletes the own account later
+    const members = [];
+    for (const name of ["Ben", "Cara", "Dan", "Erin", "Fred"]) members.push(await homelab.addMember(name));
+    [ben, cara, dan, erin, fred] = members;
+    leaves = await homelab.createGroup("Leaves", [cara.id]);
+    stays = await homelab.createGroup("Stays", [erin.id]);
     database = await account.createEntry("Database", { org: homelab, username: "app", password: "first", notes: "a note", fields: { token: "one" } });
     trash = await account.createEntry("Old", { org: homelab, password: "old" });
     mail = await account.createEntry("Mail", { password: "private", reprompt: true });
@@ -136,6 +175,23 @@ test("To our version and back again", async (t) => {
     secrets = await useSecrets(homelab, database);
     await homelab.connect(await homelab.createSecret(null, "OLD", "x"), trash);
     await useSecrets(deleted, await account.createEntry("Another", { org: deleted, password: "another" }));
+    for (const name of ["ben", "cara", "dan", "erin", "fred"]) {
+      const project = await homelab.createProject(name);
+      own[name] = { project, secret: await homelab.createSecret(project, name.toUpperCase(), `for ${name}`) };
+    }
+    await homelab.giveAccess(own.ben.project, { member: ben.id }, "write");
+    await homelab.giveAccess(own.cara.project, { group: leaves });
+    await homelab.giveAccess(own.dan.project, { member: dan.id });
+    await homelab.giveAccess(own.erin.project, { group: stays }, "write");
+    await homelab.giveAccess(own.fred.project, { member: fred.id });
+    // Deleting the organization has to take these with it
+    const [{ id: ownerId }] = (await account.get(`api/organizations/${deleted.id}/users`)).data;
+    const [{ id: projectId }] = (await account.get(`api/organizations/${deleted.id}/projects`)).data;
+    await deleted.setAccess(projectId, { members: { [ownerId]: "read" }, groups: { [await deleted.createGroup("Gone")]: "read" } });
+    // So that "nothing" afterwards means something
+    for (const [member, name] of [[ben, "ben"], [cara, "cara"], [dan, "dan"], [erin, "erin"], [fred, "fred"]]) {
+      assert.deepEqual(await sees(member, [own[name].secret]), { projects: [name], values: [`for ${name}`], secretsManager: true });
+    }
     vwsm(secrets.token, ["secret", "edit", secrets.secret, "--value"], "second");
     assert.equal((await database.read()).password, "second");
     stop();
@@ -145,7 +201,7 @@ test("To our version and back again", async (t) => {
   await step("Back on the official version, everything of the vault is there", async () => {
     await start(official);
     await account.login();
-    await member.login();
+    await fred.account.login();
     const { username, password, notes, fields, history } = await database.read();
     assert.deepEqual({ username, password, notes, fields }, { username: "app", password: "second", notes: "a note", fields: { token: "one" } });
     assert.deepEqual(history.map((old) => old.password), ["first"]);
@@ -154,7 +210,13 @@ test("To our version and back again", async (t) => {
     await trash.delete();
     await database.edit({ password: "third" });
     await account.call("DELETE", `api/organizations/${deleted.id}`, { masterPasswordHash: account.passwordHash });
-    await member.post("api/accounts/delete", { masterPasswordHash: member.passwordHash });
+    // The role of Dan changes and back, and the group which stays gets another name
+    await homelab.setRole(dan.id, 1);
+    await homelab.setRole(dan.id, 2);
+    await homelab.editGroup(stays, { name: "Stays renamed" });
+    await homelab.removeMember(ben.id);
+    await homelab.deleteGroup(leaves);
+    await fred.account.post("api/accounts/delete", { masterPasswordHash: fred.account.passwordHash });
     const day = 86_400_000;
     const range = new URLSearchParams({ start: new Date(Date.now() - day).toISOString(), end: new Date(Date.now() + day).toISOString() });
     assert.ok((await account.get(`api/organizations/${homelab.id}/events?${range}`)).data.length > 0);
@@ -168,16 +230,34 @@ test("To our version and back again", async (t) => {
     assert.equal(await homelab.linkState(secrets.secret), "vaultChanged");
     assert.equal(vwsm(secrets.token, ["secret", "get", secrets.secret]), "third");
     assert.equal(await homelab.link(await homelab.secretId("OLD")), null);
+
+    assert.deepEqual(await sees(dan, [own.dan.secret, own.ben.secret]), { projects: ["dan"], values: ["for dan", 404], secretsManager: true });
+    assert.deepEqual(await sees(erin, [own.erin.secret]), { projects: ["erin"], values: ["for erin"], secretsManager: true });
+    await erin.org.editSecret(own.erin.secret, { value: "still writes" });
+    assert.equal((await homelab.secret(own.erin.secret)).value, "still writes");
+    for (const [member, name] of [[ben, "ben"], [cara, "cara"]]) {
+      assert.deepEqual(await sees(member, [own[name].secret]), { projects: [], values: [404], secretsManager: false });
+    }
+    for (const name of ["ben", "cara", "fred"]) {
+      const { members, groups } = await homelab.access(own[name].project);
+      assert.deepEqual([members, groups], [{}, {}], name);
+    }
     stop();
     rows();
+    assert.deepEqual(entries([ben.id, fred.id], [leaves]), [0, 0]);
+    assert.deepEqual(entries([dan.id], [stays]), [1, 1]);
+    // Nothing of the deleted organization
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_user_access_policies"), [{ n: 1 }]);
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_group_access_policies"), [{ n: 1 }]);
   });
 
   await step("The tables of our version can be removed", async () => {
     const official = Object.entries(withoutMigration(rows()));
-    const file = join(serverRepo, "migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql");
     const store = new DatabaseSync(join(data, "db.sqlite3"));
-    store.exec(readFileSync(file, "utf8"));
-    store.exec("DELETE FROM __diesel_schema_migrations WHERE version = '20261231120000'");
+    for (const [version, name] of MIGRATIONS) {
+      store.exec(readFileSync(join(serverRepo, "migrations/sqlite", name, "down.sql"), "utf8"));
+      assert.equal(store.prepare("DELETE FROM __diesel_schema_migrations WHERE version = ?").run(version).changes, 1);
+    }
     const names = store.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sm\\_%' ESCAPE '\\'").all();
     store.close();
     assert.deepEqual(names, []);
