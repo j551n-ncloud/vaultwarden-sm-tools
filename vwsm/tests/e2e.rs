@@ -1026,8 +1026,15 @@ impl<'a> Entry<'a> {
             key,
             wrapped_key,
         };
+        // The one the organization was made with. The server lists collections in no fixed order.
         let collections = admin.client.get(&format!("/api/organizations/{}/collections", org.id)).unwrap();
-        let body = json!({ "cipher": body(&entry), "collectionIds": [collections["data"][0]["id"]] });
+        let default = collections["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|collection| decrypt(collection["name"].as_str().unwrap(), &org.key).unwrap() == "Default")
+            .expect("No collection Default");
+        let body = json!({ "cipher": body(&entry), "collectionIds": [default["id"]] });
         let created = admin.client.post("/api/ciphers/create", &body).unwrap();
         entry.id = created["id"].as_str().unwrap().to_owned();
         entry
