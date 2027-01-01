@@ -407,7 +407,11 @@ test("an Owner with one organization on finds the one which is off in the switch
   const entry = switcher.getByRole("link", { name: /Sleepy/ }).or(switcher.getByRole("button", { name: /Sleepy/ })).first();
   if (!(await entry.isVisible())) await switcher.getByRole("button", { name: /toggle|expand/i }).first().click();
   await entry.waitFor();
-  assert.match(await entry.textContent(), /\boff\b/i);
+  // The word stands behind the link, in the same row. Screen readers get it as part of the link's name
+  const row = switcher.locator("bit-nav-item").filter({ hasText: "Sleepy" });
+  assert.match(await row.innerText(), /\boff\b/i);
+  await row.getByText("off", { exact: true }).waitFor();
+  await switcher.getByRole("link", { name: /Sleepy.*\boff\b/i }).waitFor();
   await entry.click();
   await page.waitForURL((url) => url.hash.startsWith(`#/sm/${sleeping.id}`));
   await offHeading(page).waitFor();
