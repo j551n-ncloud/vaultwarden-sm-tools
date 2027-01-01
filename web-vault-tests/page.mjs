@@ -34,6 +34,16 @@ export async function newPage(options = {}) {
     socket.on("framereceived", () => page.hubs.add(socket));
     socket.on("close", () => page.hubs.delete(socket));
   });
+  // For `settled`
+  page.waiting = new Set();
+  page.lastTraffic = Date.now();
+  const traffic = (add) => (request) => {
+    page.waiting[add ? "add" : "delete"](request);
+    page.lastTraffic = Date.now();
+  };
+  page.on("request", traffic(true));
+  page.on("requestfinished", traffic(false));
+  page.on("requestfailed", traffic(false));
   page.on("pageerror", (error) => page.problems.push(`error: ${error.message}`));
   page.on("console", (message) => {
     // The failed requests are listed below, with their method
@@ -102,6 +112,18 @@ export async function eventually(get, expected) {
       if (Date.now() > end) throw error;
       await sleep(50);
     }
+  }
+}
+
+/**
+ * For checks that something is not asked: waits until every request of the window is answered and none was sent for a
+ * while, so that what follows an answer has had its turn. A timer of the page which is longer than that is not seen.
+ */
+export async function settled(page, quiet = 3_000) {
+  const end = Date.now() + 30_000;
+  while (page.waiting.size > 0 || Date.now() - page.lastTraffic < quiet) {
+    assert.ok(Date.now() < end, `The window does not come to rest: ${[...page.waiting].map((request) => withoutIds(request.url())).join()}`);
+    await sleep(50);
   }
 }
 

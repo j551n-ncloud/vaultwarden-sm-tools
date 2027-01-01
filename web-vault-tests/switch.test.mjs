@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { SERVER, machineLogin, request, signUp, vwsm, vwsmAdmin, vwsmAdminResult, vwsmResult } from "./helpers.mjs";
 import { worldTest } from "./connected.mjs";
-import { button, connected as connectedToServer, dialog, eventually, login, main, newPage, open, vaultTests } from "./page.mjs";
+import { button, connected as connectedToServer, dialog, eventually, login, main, newPage, open, settled, vaultTests } from "./page.mjs";
 
 const SWITCHED = 2291;
 /** A route which only persons can call. To a machine it answers 401, whether the organization is on or not. */
@@ -332,8 +332,7 @@ test("the web vault asks nothing for an organization which is off, also after th
   await shut.switchSecretsManager(false);
   const { page, asked } = await visit();
   await eventually(() => of(asked, ids[0]).length > 0, true);
-  // Nothing to wait for if nothing is asked, as it should be
-  await page.waitForTimeout(3_000);
+  await settled(page);
   assert.deepEqual(asked.filter((path) => !of([path], ids[0]).length), []);
   assert.deepEqual(page.problems, []);
 });
@@ -362,8 +361,7 @@ test("switching to an organization which is off asks nothing of it", { timeout: 
   if (!(await target.isVisible())) await switcher.getByRole("button", { name: /toggle|expand/i }).first().click();
   await target.click();
   await offHeading(page).waitFor();
-  // Nothing to wait for if nothing is asked, as it should be
-  await page.waitForTimeout(2_000);
+  await settled(page);
   assert.deepEqual(asked.filter((path) => ofDark.some((id) => path.includes(id))), []);
   assert.deepEqual(page.problems, []);
 });
@@ -377,18 +375,20 @@ worldTest("a question which waits asks nothing of an organization which was swit
   const question = dialog(page, "Use the new value in your vault too?");
   await question.waitFor();
   await connectedToServer(page);
+  await settled(page);
 
+  // From before the switch, so that what the window asks while it learns of it counts
+  asked.length = 0;
   const synced = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sync");
   await org.switchSecretsManager(false);
   await synced;
   await offHeading(page).waitFor();
-  asked.length = 0;
   // Whatever is still asked of the person gets an answer
   for (let i = 0; i < both.length && (await question.isVisible()); i++) {
     await button(question, "Use in the vault").click();
-    await page.waitForTimeout(1_000);
+    await settled(page, 1_000);
   }
-  await page.waitForTimeout(2_000);
+  await settled(page);
   assert.deepEqual(asked.filter((path) => !path.endsWith("/secrets-manager")), []);
   for (const { entry } of both) assert.equal((await entry.read()).password, "before");
 });

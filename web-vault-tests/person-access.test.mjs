@@ -779,15 +779,19 @@ async function notifications(account) {
   // The type of a message, as MessagePack writes `"Type": 5`
   const syncVault = Buffer.from([0xa4, ...Buffer.from("Type"), 5]);
   let count = 0;
+  // The server answers the choice of the protocol with `{}`, and then this window hears what changes
+  const { promise: ready, resolve: isReady } = Promise.withResolvers();
   socket.addEventListener("message", ({ data }) => {
-    if (Buffer.from(data).includes(syncVault)) count += 1;
+    const message = Buffer.from(data);
+    if (typeof data === "string" ? data === "{}\x1e" : message.equals(Buffer.from("{}\x1e"))) isReady();
+    if (message.includes(syncVault)) count += 1;
   });
   await new Promise((resolve, reject) => {
     socket.addEventListener("open", resolve);
     socket.addEventListener("error", () => reject(new Error("No connection to the notifications")));
   });
   socket.send('{"protocol":"messagepack","version":1}\x1e');
-  await sleep(500);
+  await Promise.race([ready, sleep(5_000).then(() => assert.fail("The notifications do not answer"))]);
   return {
     /** Runs `change`, and returns once the account has a newer revision date and got a SyncVault after it. */
     async expect(change) {
@@ -814,6 +818,7 @@ test("members sync again when an entry of their group changes, and when a projec
 
   for (const level of ["read", "write"]) await gus.expect(() => org.giveAccess(projects.web, { group }, level));
   await gus.expect(() => org.takeAccess(projects.web, { group }));
-  await org.giveAccess(projects.api, { group });
+  // Waited for, so that its message can not pass for the one of the deletion
+  await gus.expect(() => org.giveAccess(projects.api, { group }));
   await gus.expect(() => dina.expect(() => alice.post("api/projects/delete", [projects.api])));
 });

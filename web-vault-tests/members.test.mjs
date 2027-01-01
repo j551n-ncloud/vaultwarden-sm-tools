@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { signUp } from "./helpers.mjs";
-import { button, choose, connected as online, dialog, eventually, field, main, menu, names, nestSelect, nestedUnder, open, save, vaultTests } from "./page.mjs";
+import { button, choose, connected as online, dialog, eventually, field, main, menu, names, nestedUnder, nestSelect, open, save, settled, vaultTests } from "./page.mjs";
 
 const alice = await signUp("Alice", { orgs: ["Dialog", "Access", "Read", "Write", "Lost", "Some", "Less"] });
 const [nesting, giving, reading, writing, losing, some, less] = alice.orgs;
@@ -406,7 +406,7 @@ vaultTests(demoted.account)("an edit dialog has nothing left to change when writ
   // There is no button to save with, so the form is submitted directly, and with the key which does that
   await field(opened, "Name").press("Enter");
   await opened.locator("form").evaluate((form) => form.requestSubmit());
-  await page.waitForTimeout(1_000);
+  await settled(page);
   page.off("request", record);
   assert.deepEqual(sent, []);
   assert.equal((await less.secret(await less.secretId("WEB"))).value, "the value of web");
