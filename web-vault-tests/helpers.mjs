@@ -304,9 +304,15 @@ class Org {
     };
   }
 
-  /** Replaces all entries of the project. Without `version`, whatever is there. */
-  async setAccess(projectId, { members = {}, groups = {} } = {}, version) {
-    const requests = (levels) => Object.entries(levels).map(([grantedId, level]) => ({ grantedId, read: true, write: level === "write" }));
+  /**
+   * Replaces all entries of the project. Without `version`, whatever is there. `expectedNames` has for some ids of members
+   * or groups the email or name which they were chosen by, which the server then compares.
+   */
+  async setAccess(projectId, { members = {}, groups = {} } = {}, version, expectedNames = {}) {
+    const requests = (levels) =>
+      Object.entries(levels).map(([grantedId, level]) => ({
+        grantedId, read: true, write: level === "write", expectedName: expectedNames[grantedId],
+      }));
     await this.owner.put(`api/projects/${projectId}/granted-policies`, {
       userGrantedPolicyRequests: requests(members),
       groupGrantedPolicyRequests: requests(groups),
@@ -314,16 +320,16 @@ class Org {
     });
   }
 
-  /** `who` is `{ member: id }` or `{ group: id }`. The other entries stay. */
-  async giveAccess(projectId, who, level = "read") {
-    await this.#changeAccess(projectId, who, level);
+  /** `who` is `{ member: id }` or `{ group: id }`. The other entries stay. `expectedName` as for `setAccess`. */
+  async giveAccess(projectId, who, level = "read", expectedName) {
+    await this.#changeAccess(projectId, who, level, expectedName);
   }
 
   async takeAccess(projectId, who) {
     await this.#changeAccess(projectId, who, null);
   }
 
-  async #changeAccess(projectId, { member, group }, level) {
+  async #changeAccess(projectId, { member, group }, level, expectedName) {
     assert.ok((member === undefined) !== (group === undefined), "Either a member or a group");
     const { version, ...access } = await this.access(projectId);
     const [list, id] = member === undefined ? [access.groups, group] : [access.members, member];
@@ -331,7 +337,7 @@ class Org {
     if ((list[id] ?? null) === level) return;
     if (level) list[id] = level;
     else delete list[id];
-    await this.setAccess(projectId, access, version);
+    await this.setAccess(projectId, access, version, { [id]: expectedName });
   }
 
   // Secrets as the server sends them and changes of them, for whoever `owner` is
@@ -489,10 +495,21 @@ export async function machineLogin(token) {
 
 // vwsm
 
+let beforeForward = null;
+
+/** Runs `hook` with method and path of each request of vwsm before it reaches the server. `null` ends that. */
+export const onVwsmRequest = (hook) => (beforeForward = hook);
+
 /** vwsm doesn't trust the certificate of the test, but it takes HTTP on this computer. So this passes it on. */
 const forwarder = createServer(async (incoming, outgoing) => {
   const { method, headers, url } = incoming;
   const body = Buffer.concat(await incoming.toArray());
+  try {
+    await beforeForward?.(method, url);
+  } catch (error) {
+    console.error(error);
+    return outgoing.destroy();
+  }
   const upstream = httpsRequest(SERVER + url, { method, headers }, (response) => {
     outgoing.writeHead(response.statusCode, response.headers);
     response.pipe(outgoing);
@@ -529,9 +546,11 @@ async function output(result) {
 /** As a machine, with its token. */
 export const vwsm = (token, args, stdin) => output(vwsmResult(token, args, stdin));
 
+export const vwsmAdminResult = (account, args, stdin = "") =>
+  runVwsm({ VWSM_EMAIL: account.email, VWSM_PASSWORD: PASSWORD }, ["admin", ...args], stdin);
+
 /** As an Owner or Admin, with the master password. */
-export const vwsmAdmin = (account, args, stdin = "") =>
-  output(runVwsm({ VWSM_EMAIL: account.email, VWSM_PASSWORD: PASSWORD }, ["admin", ...args], stdin));
+export const vwsmAdmin = (account, args, stdin) => output(vwsmAdminResult(account, args, stdin));
 
 // The database
 

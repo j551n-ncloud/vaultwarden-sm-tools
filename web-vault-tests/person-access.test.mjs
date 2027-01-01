@@ -2,9 +2,9 @@
 // page. The server needs ORG_GROUPS_ENABLED and ORG_EVENTS_ENABLED.
 
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
-import { machineLogin, request, signUp } from "./helpers.mjs";
+import { machineLogin, onVwsmRequest, request, signUp, vwsmAdmin, vwsmAdminResult } from "./helpers.mjs";
 
 const alice = await signUp("Alice", { orgs: [] });
 
@@ -410,4 +410,125 @@ test("the first entry gives the Secrets Manager and the last one takes it, and t
     assert.equal(await ben.account.secretsManager(org), has);
     assert.notDeepEqual(await ben.account.revisionDate(), before);
   }
+});
+
+// The name which a member or group was chosen by (Addition 18c). The server compares it in the write itself.
+
+/** A project, a member and a group, with what is stored and what is logged about the access. */
+async function withNames() {
+  const { org, projects } = await setUp("web");
+  const ben = await org.addMember("Ben");
+  const group = await org.createGroup("Developers");
+  const project = projects.web;
+  const stored = async () => [await org.access(project), (await org.events()).filter(({ type }) => type === 2290).length];
+  return { org, project, ben, group, stored };
+}
+
+test("a wrong expected name of a group or member changes nothing", async () => {
+  const { org, project, ben, group, stored } = await withNames();
+  const other = await org.addMember("Cara");
+  const before = await stored();
+  // A group name is compared exactly, and one which is wrong refuses the right ones with it
+  for (const [members, groups, names] of [
+    [{}, { [group]: "read" }, { [group]: "Others" }],
+    [{}, { [group]: "read" }, { [group]: "developers" }],
+    [{}, { [group]: "read" }, { [group]: "" }],
+    [{ [ben.id]: "read" }, {}, { [ben.id]: other.account.email }],
+    [{ [ben.id]: "read" }, {}, { [ben.id]: "" }],
+    [{ [ben.id]: "read", [other.id]: "write" }, { [group]: "read" }, { [ben.id]: ben.account.email, [group]: "Others" }],
+  ]) {
+    await refused(org.setAccess(project, { members, groups }, before[0].version, names), 409);
+    await refused(org.setAccess(project, { members, groups }, undefined, names), 409);
+  }
+  assert.deepEqual(await stored(), before);
+
+  // Also for an entry which is there already, where only the level changes
+  await org.giveAccess(project, { group });
+  const given = await stored();
+  await refused(org.giveAccess(project, { group }, "write", "Others"), 409);
+  assert.deepEqual(await stored(), given);
+});
+
+test("the right expected name passes, an email in any case", async () => {
+  const { org, project, ben, group } = await withNames();
+  await org.giveAccess(project, { group }, "read", "Developers");
+  await org.giveAccess(project, { member: ben.id }, "read", ben.account.email.toUpperCase());
+  await org.giveAccess(project, { member: ben.id }, "write", ben.account.email);
+  const { members, groups } = await org.access(project);
+  assert.deepEqual([members, groups], [{ [ben.id]: "write" }, { [group]: "read" }]);
+});
+
+test("the expected name of an invited member is the email of the invitation", async () => {
+  const { org, project, stored } = await withNames();
+  const email = `invited-${randomUUID().slice(0, 8)}@example.com`;
+  const users = `api/organizations/${org.id}/users`;
+  await alice.post(`${users}/invite`, { emails: [email], type: 2 });
+  const { id } = (await alice.get(users)).data.find((user) => user.email === email);
+  const before = await stored();
+  await refused(org.giveAccess(project, { member: id }, "read", `not-${email}`), 409);
+  assert.deepEqual(await stored(), before);
+  await org.giveAccess(project, { member: id }, "read", email.toUpperCase());
+  assert.deepEqual((await org.access(project)).members, { [id]: "read" });
+});
+
+test("without an expected name nothing is compared", async () => {
+  const { org, project, ben, group } = await withNames();
+  await org.editGroup(group, { name: "Renamed" });
+  await org.giveAccess(project, { group });
+  await org.giveAccess(project, { member: ben.id });
+  const { members, groups } = await org.access(project);
+  assert.deepEqual([members, groups], [{ [ben.id]: "read" }, { [group]: "read" }]);
+});
+
+test("the expected name is not part of the version of the access", async () => {
+  const { org, project, ben, group } = await withNames();
+  // Addition 18: SHA-256 of the sorted lines of what is read
+  const lines = [`user ${ben.id} 1\n`, `group ${group} 0\n`].sort().join("");
+  const expected = createHash("sha256").update(lines).digest("hex");
+  const entries = { members: { [ben.id]: "write" }, groups: { [group]: "read" } };
+  await org.setAccess(project, entries, undefined, { [ben.id]: ben.account.email, [group]: "Developers" });
+  assert.equal((await org.access(project)).version, expected);
+  await org.editGroup(group, { name: "Renamed" });
+  assert.equal((await org.access(project)).version, expected);
+  await org.setAccess(project, entries, expected);
+  assert.equal((await org.access(project)).version, expected);
+});
+
+test("a group which was renamed between reading and writing is refused", async () => {
+  const { org, project, group, stored } = await withNames();
+  const [read] = await stored();
+  await org.editGroup(group, { name: "Contractors" });
+  const before = await stored();
+  // The version is still the same, so only the name can tell
+  assert.equal(before[0].version, read.version);
+  await refused(org.setAccess(project, { groups: { [group]: "write" } }, read.version, { [group]: "Developers" }), 409);
+  assert.deepEqual(await stored(), before);
+});
+
+test("vwsm gives a group which is renamed before it writes nothing, and no other one either", async (context) => {
+  const { org, project, group, stored } = await withNames();
+  const before = await stored();
+  let writes = 0;
+  onVwsmRequest(async (method, path) => {
+    if (method !== "PUT" || !path.endsWith("/granted-policies")) return;
+    // Only before the first one, a second write would go through
+    if (writes++) return;
+    await org.editGroup(group, { name: "Contractors" });
+    await org.createGroup("Developers");
+  });
+  context.after(() => onVwsmRequest(null));
+  const { code, stderr } = await vwsmAdminResult(alice, ["give-access", org.id, project, "--group", "Developers", "--write"]);
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /The members or groups changed meanwhile, nothing was changed/);
+  assert.equal(writes, 1);
+  assert.deepEqual(await stored(), before);
+});
+
+test("vwsm sends a name which the server accepts", async () => {
+  const { org, project, ben, group } = await withNames();
+  await vwsmAdmin(alice, ["give-access", org.id, project, "--member", ben.account.email.toUpperCase()]);
+  await vwsmAdmin(alice, ["give-access", org.id, project, "--group", "Developers", "--write"]);
+  await vwsmAdmin(alice, ["give-access", org.id, project, "--member", ben.account.email, "--write"]);
+  const { members, groups } = await org.access(project);
+  assert.deepEqual([members, groups], [{ [ben.id]: "write" }, { [group]: "write" }]);
 });
