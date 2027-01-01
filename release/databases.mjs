@@ -1,6 +1,7 @@
 // IMAGE=<ours> OFFICIAL=vaultwarden/server:1.38.0 node --test release/databases.mjs
 // Also needs VWSM and PLAYWRIGHT_CORE. PARTS=api leaves out the tests in the browser. DATABASES=postgres (a list with
-// commas) runs only these. See README.md.
+// commas) runs only these. KEEP_LOGS=1 keeps the logs of a
+// run which passed. See README.md.
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -787,7 +788,8 @@ const apiFiles = ["person-access.test.mjs", "at-once-access.test.mjs", "at-once-
 const browserPort = 8364;
 let passed = true;
 after(() => {
-  if (passed) rmSync(logs, { recursive: true, force: true });
+  if (process.env.KEEP_LOGS) console.log(`The logs are in ${logs}`);
+  else if (passed) rmSync(logs, { recursive: true, force: true });
   else console.error(`The logs are in ${logs}`);
 });
 
