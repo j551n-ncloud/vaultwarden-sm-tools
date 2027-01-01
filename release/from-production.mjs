@@ -92,7 +92,9 @@ async function flags(account, org) {
 }
 
 test("the new image on the data of the production image", { timeout: 900_000 }, async (t) => {
-  let anna, ben, org, unused, resting, restingToken, before, token, writer, shared, personal;
+  let anna, ben, carl, org, unused, resting, restingToken, before, token, writer, shared, personal;
+  // Each one has only this kind of data when the new image starts the first time
+  let projectOnly, secretOnly, machineOnly;
   const secrets = {};
   // Each step needs what the ones before it have done
   let failed = false;
@@ -114,8 +116,13 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
   await step("The production image makes the data", async () => {
     await start(production);
     // It has no switch
-    anna = await signUp("Anna", { orgs: ["Homelab", "Unused", "Resting"], secretsManager: false });
-    [org, unused, resting] = anna.orgs;
+    const names = ["Homelab", "Unused", "Resting", "Project only", "Secret only", "Machine only"];
+    anna = await signUp("Anna", { orgs: names, secretsManager: false });
+    [org, unused, resting, projectOnly, secretOnly, machineOnly] = anna.orgs;
+    await projectOnly.createProject("alone");
+    // In no project
+    await secretOnly.createSecret(null, "ALONE", "alone");
+    await machineOnly.createMachine("alone");
     // Uses the Secrets Manager, and is switched off later
     const web = await resting.createProject("web");
     secrets.resting = await resting.createSecret(web, "RESTING", "resting value");
@@ -136,6 +143,8 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     // May change the connected entry
     writer = await org.createToken(await org.createMachine("rotator", { [grafana]: "write" }, true), "ci");
     ben = await org.addMember("Ben");
+    // An Admin, who connects an entry of the own vault later
+    carl = await org.addMember("Carl", { type: 1 });
     before = await state();
     assert.deepEqual(before.values, { plain: "plain value", fromOrgEntry: "db pass", fromOwnEntry: "mail pass" });
     assert.throws(() => vwsm(token, "secret", "get", secrets.hidden), /404/);
@@ -147,7 +156,9 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
   await step("The new image: on where it was used, off elsewhere, without a step by hand", async () => {
     await start(ours);
     await anna.login();
-    assert.deepEqual(await org.secretsManagerSwitch(), { enabled: true });
+    for (const used of [org, resting, projectOnly, secretOnly, machineOnly]) {
+      assert.deepEqual(await used.secretsManagerSwitch(), { enabled: true }, used.name);
+    }
     assert.deepEqual(await unused.secretsManagerSwitch(), { enabled: false });
     assert.deepEqual([await flags(anna, org), await flags(anna, unused)], [[true, true], [false, false]]);
     assert.deepEqual(await state(), before);
@@ -171,7 +182,8 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
   await step("The database is sound, and nobody has new access", () => {
     assert.deepEqual(query("PRAGMA integrity_check"), [{ integrity_check: "ok" }]);
     assert.deepEqual(query("PRAGMA foreign_key_check"), []);
-    assert.deepEqual(query("SELECT org_uuid FROM sm_organizations ORDER BY org_uuid"), [org.id, resting.id].sort().map((id) => ({ org_uuid: id })));
+    const used = [org, resting, projectOnly, secretOnly, machineOnly].map(({ id }) => id).sort();
+    assert.deepEqual(query("SELECT org_uuid FROM sm_organizations ORDER BY org_uuid"), used.map((id) => ({ org_uuid: id })));
     for (const table of ["sm_user_access_policies", "sm_group_access_policies"]) {
       assert.deepEqual(query(`SELECT count(*) AS n FROM ${table}`), [{ n: 0 }], table);
     }
@@ -181,14 +193,31 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
   await step("Back to the production image and forward again, every connection counts as before", async () => {
     await start(ours);
     await anna.login();
+    await carl.account.login();
     // Like the web vault does for the changed entries, so that both are in sync before
     await org.connect(secrets.fromOrgEntry, shared);
     await org.connect(secrets.fromOwnEntry, personal);
-    const links = async () => [await org.linkState(secrets.fromOrgEntry), await org.linkState(secrets.fromOwnEntry)];
+    // Of the own vault of the Admin when it is connected, and an entry of the organization afterwards
+    const handedOver = await carl.account.createEntry("Router", { password: "router pass" });
+    secrets.fromSharedEntry = await carl.org.createSecret(await org.projectId("Apps/grafana"), "FROM_SHARED_ENTRY", "x");
+    await carl.org.connect(secrets.fromSharedEntry, handedOver);
+    await handedOver.share(org, anna);
+    const links = async () => {
+      const found = [];
+      for (const name of ["fromOrgEntry", "fromOwnEntry", "fromSharedEntry"]) found.push(await org.linkState(secrets[name]));
+      return found;
+    };
     const counted = await links();
-    assert.deepEqual(counted, ["synced", "synced"]);
+    assert.deepEqual(counted, ["synced", "synced", "synced"]);
+    const { data: members } = await anna.get(`api/organizations/${org.id}/users`);
+    const annaInOrg = members.find(({ email }) => email === anna.email).id;
     await resting.switchSecretsManager(false);
     assert.equal(lines(stop(), /panicked|\[ERROR\]/), "");
+
+    /** For which membership the connection to the personal entry of Anna counts, and which one it was made for. */
+    const ownership = () => query(`SELECT sm_secret_links.owner_member_uuid AS counts_for, sm_personal_links.member_uuid AS made_for
+      FROM sm_secret_links JOIN sm_personal_links USING (secret_uuid) WHERE secret_uuid = '${secrets.fromOwnEntry}'`);
+    assert.deepEqual(ownership(), [{ counts_for: annaInOrg, made_for: annaInOrg }]);
 
     await start(production);
     await anna.login();
@@ -197,11 +226,15 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     await personal.edit({ password: "mail pass, third" });
     await org.connect(secrets.fromOwnEntry, personal);
     await org.connect(secrets.fromOrgEntry, shared);
+    // The Admin leaves. The entry which they shared stays with the organization
+    await org.removeMember(carl.id);
     // An organization which starts to use the Secrets Manager now. The production image has no switch
     await unused.createProject("started");
     // And knows nothing of the one which was switched off
     assert.equal(vwsm(restingToken, "secret", "get", secrets.resting), "resting value");
     assert.equal(lines(stop(), /panicked/), "");
+    // The production image has dropped for whom the connection counts. What the repair needs is still there
+    assert.deepEqual(ownership(), [{ counts_for: null, made_for: annaInOrg }]);
 
     await start(ours);
     await anna.login();
@@ -213,10 +246,10 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     assert.equal((await shared.read()).password, "db pass, rotated");
     await personal.edit({ password: "mail pass, fourth" });
     assert.equal(await org.linkState(secrets.fromOwnEntry), "vaultChanged");
+    await handedOver.edit({ password: "router pass, new" });
+    assert.equal(vwsm(token, "secret", "get", secrets.fromSharedEntry), "router pass, new", "the entry which was shared");
     assert.equal(lines(stop(), /panicked|\[ERROR\]/), "");
-    assert.deepEqual(query("SELECT count(*) AS n FROM sm_secret_links WHERE owner_member_uuid IS NOT NULL"), [{ n: 1 }]);
-    // The connection to the personal entry, and for whom it was made
-    assert.deepEqual(query("SELECT secret_uuid, member_uuid IS NOT NULL AS counts FROM sm_personal_links"), [{ secret_uuid: secrets.fromOwnEntry, counts: 1 }]);
+    assert.deepEqual(ownership(), [{ counts_for: annaInOrg, made_for: annaInOrg }]);
   });
 
   // A run of its own, since the server logs refusals as errors

@@ -27,7 +27,7 @@ const MIGRATIONS = [
 const folder = mkdtempSync(join(tmpdir(), "there-and-back-"));
 let data = join(folder, "data");
 mkdirSync(data);
-const container = `there-and-back-${process.pid}`;
+const container = `smtest-there-and-back-${process.pid}`;
 // The log of each run of a container, kept if something fails
 const logs = mkdtempSync(join(tmpdir(), "there-and-back-logs-"));
 let runs = 0;
@@ -190,6 +190,8 @@ test("To our version and back again", async (t) => {
   let resting, restingEntry, kept;
   // Members of homelab, their groups, and for each one a project of its own with one secret
   let ben, cara, dan, erin, fred, leaves, stays, gone, goneOwner;
+  // An Admin of homelab, whose own entry gets connected and then shared, and who is removed by the official version
+  let carl, handedOver;
   const own = {};
   // Each step needs what the ones before it have done
   let failed = false;
@@ -210,6 +212,7 @@ test("To our version and back again", async (t) => {
     const members = [];
     for (const name of ["Ben", "Cara", "Dan", "Erin", "Fred"]) members.push(await homelab.addMember(name));
     [ben, cara, dan, erin, fred] = members;
+    carl = await homelab.addMember("Carl", { type: 1 });
     leaves = await homelab.createGroup("Leaves", [cara.id]);
     stays = await homelab.createGroup("Stays", [erin.id]);
     database = await account.createEntry("Database", { org: homelab, username: "app", password: "first", notes: "a note", fields: { token: "one" } });
@@ -242,7 +245,21 @@ test("To our version and back again", async (t) => {
       await org.switchSecretsManager(true);
     }
     kept = await useSecrets(resting, restingEntry);
+    // One of each other kind of data, which switching off has to keep: history, trash, access of a member and a group
+    const restingProject = await resting.projectId("web");
+    const old = await resting.createSecret(restingProject, "OLD", "first");
+    await resting.editSecret(old, { value: "second" });
+    assert.equal(await resting.deleteSecret(await resting.createSecret(restingProject, "TRASHED", "x")), null);
+    const guest = await resting.addMember("Gina");
+    await resting.giveAccess(restingProject, { member: guest.id });
+    await resting.giveAccess(restingProject, { group: await resting.createGroup("Guests", [guest.id]) });
     secrets = await useSecrets(homelab, database);
+    await carl.account.login();
+    handedOver = await carl.account.createEntry("Router", { password: "router" });
+    secrets.shared = await carl.org.createSecret(await homelab.projectId("web"), "ROUTER", "x");
+    await carl.org.connect(secrets.shared, handedOver);
+    await handedOver.share(homelab, account);
+    assert.equal(await homelab.linkState(secrets.shared), "synced");
     // Connected to an entry of the own vault of the Owner
     own.personal = await homelab.createSecret(null, "MAIL", "x");
     await homelab.connect(own.personal, mail);
@@ -282,12 +299,34 @@ test("To our version and back again", async (t) => {
     assert.equal(read(), "resting");
     assert.deepEqual([await resting.projects(), await account.secretsManager(resting)], [["web"], true]);
     const machines = await resting.machines();
+    stop();
+    // There is something of each kind in this organization, not only somewhere
+    const secretsOfIt = `secret_uuid IN (SELECT uuid FROM sm_secrets WHERE org_uuid = '${resting.id}')`;
+    const projectsOfIt = `project_uuid IN (SELECT uuid FROM sm_projects WHERE org_uuid = '${resting.id}')`;
+    const machinesOfIt = `service_account_uuid IN (SELECT uuid FROM sm_service_accounts WHERE org_uuid = '${resting.id}')`;
+    for (const [table, where] of [
+      ["sm_projects", `org_uuid = '${resting.id}'`], ["sm_secrets", `org_uuid = '${resting.id}'`],
+      ["sm_secrets", `org_uuid = '${resting.id}' AND deleted_at IS NOT NULL`], ["sm_secret_versions", secretsOfIt],
+      ["sm_secret_links", secretsOfIt], ["sm_service_accounts", `org_uuid = '${resting.id}'`],
+      ["sm_access_tokens", machinesOfIt], ["sm_access_policies", machinesOfIt],
+      ["sm_user_access_policies", projectsOfIt], ["sm_group_access_policies", projectsOfIt],
+    ]) {
+      assert.ok(query(`SELECT count(*) AS n FROM ${table} WHERE ${where}`)[0].n > 0, `${table} WHERE ${where}`);
+    }
+    // Everything as it is right before, and right after switching off. Only the switch itself may change
+    const switchedOn = ourRows();
+    const { ciphers } = rows();
+    await start(ours);
+    await account.login();
     await resting.switchSecretsManager(false);
     stop();
     const stored = ourRows();
-    for (const table of ["sm_projects", "sm_secrets", "sm_secret_links", "sm_service_accounts", "sm_access_tokens"]) {
-      assert.ok(stored[table].length > 0, table);
-    }
+    const ofSwitch = (all) => all.sm_organizations.map((row) => JSON.parse(row));
+    const others = (all) => ofSwitch(all).filter(({ org_uuid }) => org_uuid !== resting.id);
+    assert.deepEqual({ ...stored, sm_organizations: [] }, { ...switchedOn, sm_organizations: [] }, "lost or changed by switching off");
+    assert.deepEqual(others(stored), others(switchedOn));
+    assert.deepEqual([switchedOn, stored].map((all) => ofSwitch(all).find(({ org_uuid }) => org_uuid === resting.id).enabled), [1, 0]);
+    assert.deepEqual(rows().ciphers, ciphers);
     let password = "resting";
     for (const image of [ours, official, ours]) {
       await start(image);
@@ -336,6 +375,8 @@ test("To our version and back again", async (t) => {
     await homelab.editGroup(stays, { name: "Stays renamed" });
     assert.equal((await account.get(`api/organizations/${homelab.id}/groups/${stays}/details`)).name, "Stays renamed");
     await homelab.removeMember(ben.id);
+    // The entry which this Admin shared stays with the organization
+    await homelab.removeMember(carl.id);
     await homelab.deleteGroup(leaves);
     await fred.account.post("api/accounts/delete", { masterPasswordHash: fred.account.passwordHash });
     const day = 86_400_000;
@@ -354,6 +395,9 @@ test("To our version and back again", async (t) => {
     assert.equal(await homelab.linkState(secrets.secret), "vaultChanged");
     assert.equal(await homelab.linkState(own.personal), "synced");
     assert.equal(vwsm(secrets.token, ["secret", "get", secrets.secret]), "third");
+    assert.equal(await homelab.linkState(secrets.shared), "synced", "the entry which was shared");
+    await handedOver.edit({ password: "router, new" });
+    assert.equal(vwsm(secrets.token, ["secret", "get", secrets.shared]), "router, new", "the entry which was shared");
     assert.equal(await homelab.link(await homelab.secretId("OLD")), null);
 
     assert.deepEqual(await sees(dan, [own.dan.secret, own.ben.secret]), { projects: ["dan"], values: ["for dan", 404], secretsManager: true }, "what Dan sees");
@@ -374,8 +418,9 @@ test("To our version and back again", async (t) => {
     assert.deepEqual(entries([dan.id], [stays]), [1, 1]);
     // Nothing of the deleted organization
     assert.deepEqual(query("SELECT count(*) AS n FROM sm_organizations WHERE org_uuid = ?", deleted.id), [{ n: 0 }]);
-    assert.deepEqual(query("SELECT count(*) AS n FROM sm_user_access_policies"), [{ n: 1 }]);
-    assert.deepEqual(query("SELECT count(*) AS n FROM sm_group_access_policies"), [{ n: 1 }]);
+    // Of Dan and of the group which stays, and one of each in the organization which was switched off
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_user_access_policies"), [{ n: 2 }]);
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_group_access_policies"), [{ n: 2 }]);
   });
 
   await step("The command of the README removes the tables of our version", async () => {

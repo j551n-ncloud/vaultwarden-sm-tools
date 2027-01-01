@@ -227,6 +227,23 @@ class Entry {
     await this.account.put(this.path(), cipher);
   }
 
+  /**
+   * Shares a personal entry into the organization, as the apps do it, into its first collection. `by` is an account which
+   * uses the entry afterwards, which has to be an Owner or Admin there.
+   */
+  async share(org, by = this.account) {
+    const content = await this.read();
+    const { revisionDate, reprompt } = await this.account.get(this.path());
+    const { data } = await this.account.get(`api/organizations/${org.id}/collections`);
+    // The entry keeps its key, which the key of the organization wraps from now on
+    this.wrappedKey = this.wrappedKey && encrypt(org.key, this.key);
+    if (!this.wrappedKey) this.key = org.key;
+    this.outerKey = org.key;
+    const cipher = { ...this.seal(content), organizationId: org.id, reprompt, lastKnownRevisionDate: revisionDate };
+    await this.account.put(`${this.path()}/share`, { cipher, collectionIds: [data[0].id] });
+    this.account = by;
+  }
+
   trash = () => this.account.put(`${this.path()}/delete`);
   restore = () => this.account.put(`${this.path()}/restore`);
   delete = () => this.account.call("DELETE", this.path());
