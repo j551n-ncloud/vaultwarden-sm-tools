@@ -327,6 +327,8 @@ class Org {
     assert.ok((member === undefined) !== (group === undefined), "Either a member or a group");
     const { version, ...access } = await this.access(projectId);
     const [list, id] = member === undefined ? [access.groups, group] : [access.members, member];
+    // Nothing to replace, like vwsm and the web vault
+    if ((list[id] ?? null) === level) return;
     if (level) list[id] = level;
     else delete list[id];
     await this.setAccess(projectId, access, version);

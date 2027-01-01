@@ -103,7 +103,8 @@ test("a member with write changes, but moves nothing to where they can't write",
     await refused(ben.org.editSecret(secrets.web, { value: "moved", project }));
     await refused(ben.org.createSecret(project, "NEW", "x"));
   }
-  await refused(ben.org.createSecret(projects.web, "TWO", "x", "", { projectIds: [projects.web, projects.api] }));
+  // Two projects are a wrong request for everybody, also with write in both of them
+  await refused(ben.org.createSecret(projects.web, "TWO", "x", "", { projectIds: [projects.web, projects.api] }), 400);
   await refused(ben.org.editSecret(secrets.readonly, { project: projects.web }));
   await refused(ben.org.editSecret(secrets.none, { project: projects.web }));
   assert.deepEqual(await state(org), before);
@@ -252,7 +253,8 @@ test("machine accounts and members reach no route for Owners and Admins", async 
   const ben = await org.addMember("Ben");
   await org.giveAccess(projects.web, { member: ben.id }, "write");
   const machine = await org.createMachine("ci", { [projects.web]: "write" });
-  const bearer = await machineLogin(await org.createToken(machine, "ci"));
+  const machineToken = await org.createToken(machine, "ci");
+  const bearer = await machineLogin(machineToken);
 
   const access = `api/projects/${projects.web}/granted-policies`;
   const entries = { userGrantedPolicyRequests: [], groupGrantedPolicyRequests: [] };
@@ -274,7 +276,7 @@ test("machine accounts and members reach no route for Owners and Admins", async 
     ["PUT", account, name],
     ["GET", `${account}/granted-policies`], ["PUT", `${account}/granted-policies`, { projectGrantedPolicyRequests: [] }],
     ["GET", `${account}/access-tokens`], ["POST", `${account}/access-tokens`, token],
-    ["POST", `${account}/access-tokens/revoke`, { ids: [randomUUID()] }],
+    ["POST", `${account}/access-tokens/revoke`, { ids: [machineToken.split(".")[1]] }],
     ["GET", `${organization}/sm-events`],
     ["POST", `api/secrets/${org.id}/trash/empty`, [{ id: trashed, revisionDate: new Date().toISOString() }]],
   ];
@@ -286,6 +288,7 @@ test("machine accounts and members reach no route for Owners and Admins", async 
     assert.deepEqual(data.map(({ error }) => error), ["access denied"], path);
   }
   assert.deepEqual([await state(org), await org.machines(), await org.access(projects.web)], before);
+  await machineLogin(machineToken);
 });
 
 test("a member sees and restores in the trash only what they could change", async () => {
@@ -300,7 +303,7 @@ test("a member sees and restores in the trash only what they could change", asyn
   assert.deepEqual(await ben.org.trash(), ["WEB"]);
   // One which is not theirs restores none
   for (const other of [secrets.readonly, connected, randomUUID()]) await refused(ben.org.restoreSecrets(secrets.web, other));
-  assert.deepEqual(await org.trash(), ["CONNECTED", "WEB", "READONLY"]);
+  assert.deepEqual(await org.trash(), ["CONNECTED", "READONLY", "WEB"]);
   await refused(ben.account.post(`api/secrets/${org.id}/trash/empty`, [{ id: secrets.web, revisionDate: new Date().toISOString() }]));
   await ben.org.restoreSecrets(secrets.web);
   assert.deepEqual(await org.trash(), ["CONNECTED", "READONLY"]);
@@ -323,8 +326,13 @@ test("the level is the highest one, and entries go with their member, group or p
   await org.giveAccess(projects.web, { member: ben.id }, "write");
   assert.equal(await level(), true);
 
-  // Editing a member or group keeps the entries
-  await org.setRole(ben.id, 2);
+  // Editing a member or group keeps the entries, also when the role really changes
+  const role = async () => (await alice.get(`api/organizations/${org.id}/users/${ben.id}`)).type;
+  for (const type of [1, 2]) {
+    await org.setRole(ben.id, type);
+    assert.equal(await role(), type);
+    assert.deepEqual((await org.access(projects.web)).members, { [ben.id]: "write" });
+  }
   await org.editGroup(readers, { name: "Renamed" });
   assert.deepEqual((await org.access(projects.web)).members, { [ben.id]: "write" });
   assert.deepEqual((await org.access(projects.web)).groups, { [readers]: "read" });
@@ -345,7 +353,15 @@ test("entries are replaced only as a whole and as they were read, and each chang
   const { org, projects } = await setUp("web");
   const ben = await org.addMember("Ben");
   const group = await org.createGroup("Developers");
-  const changes = async () => (await org.events()).filter(({ type }) => type === 2290).length;
+  const logged = async () => (await org.events()).filter(({ type }) => type === 2290);
+  const changes = async () => (await logged()).length;
+  /** Whom the events are about, which all are by Alice for this project. */
+  const about = (events) =>
+    events.map(({ projectId, actingUserId, organizationUserId, groupId }) => {
+      assert.deepEqual([projectId, actingUserId], [projects.web, aliceId]);
+      return organizationUserId ? `member ${organizationUserId}` : `group ${groupId}`;
+    }).sort();
+  const { id: aliceId } = await alice.get("api/accounts/profile");
 
   const { version: old } = await org.access(projects.web);
   await org.setAccess(projects.web, { members: { [ben.id]: "read" } }, old);
@@ -368,8 +384,17 @@ test("entries are replaced only as a whole and as they were read, and each chang
   // Nothing changed, no event
   await org.setAccess(projects.web, { members: { [ben.id]: "read" } });
   assert.equal(await changes(), 1);
+  // The events newest first, so the new ones of a change are at the start
   await org.setAccess(projects.web, { members: { [ben.id]: "write" }, groups: { [group]: "read" } });
-  assert.equal(await changes(), 3);
+  let events = await logged();
+  assert.equal(events.length, 3);
+  assert.deepEqual(about(events.slice(0, 2)), [`group ${group}`, `member ${ben.id}`]);
+  assert.deepEqual(about(events.slice(2)), [`member ${ben.id}`]);
+  // Taking one away is a change of that one only
+  await org.setAccess(projects.web, { members: { [ben.id]: "write" } });
+  events = await logged();
+  assert.equal(events.length, 4);
+  assert.deepEqual(about(events.slice(0, 1)), [`group ${group}`]);
 });
 
 test("the first entry gives the Secrets Manager and the last one takes it, and the account syncs again", async () => {
