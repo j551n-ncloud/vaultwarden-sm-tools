@@ -565,6 +565,8 @@ fn print_vault(vault: &Vault) {
         Vault::NotConnected => {}
         Vault::Changed => warn("The vault entry was changed too."),
         Vault::NotChanged => warn("The vault entry was not changed. Open the web vault to choose."),
+        Vault::SameValue => warn("The value is the same as before, so the vault entry was not written."),
+        Vault::NothingToRestore => warn("The secret has the value of this version already. Nothing was restored."),
     }
 }
 

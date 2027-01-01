@@ -1163,6 +1163,8 @@ fn outdated_warning(secret: &Uuid) -> String {
 
 const CHANGED_TOO: &str = "The vault entry was changed too.\n";
 const NOT_CHANGED: &str = "The vault entry was not changed. Open the web vault to choose.\n";
+const SAME_VALUE: &str = "The value is the same as before, so the vault entry was not written.\n";
+const NOTHING_RESTORED: &str = "The secret has the value of this version already. Nothing was restored.\n";
 
 /// What was printed on stdout and stderr by a command which worked.
 #[track_caller]
@@ -1263,6 +1265,46 @@ fn a_machine_changes_the_vault_entry_only_with_the_switch() {
         assert_eq!(entry.password(), "both again");
         assert_eq!(link_state(&admin, &secret), "synced");
     }
+}
+
+#[test]
+// The server needs the commit a0156606 of vaultwarden-sm ("valueChanged for machines") or a later one. An older one
+// ignores `valueChanged` and writes the vault entry again, so this test fails there.
+#[ignore = "needs a server with valueChanged for machines, commit a0156606 of vaultwarden-sm"]
+fn the_same_value_again_leaves_the_history_of_the_vault_entry() {
+    let (_, admin) = sign_up("nia");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let (_, token) = machine(&admin, org, &infra, true);
+    let machine = MachineSession::login(&server(), &token).unwrap();
+    let entry = Entry::create(&admin, org, "first", true);
+    let secret = entry.connect(&infra, "DB_PASSWORD");
+    let id = secret.to_string();
+    let versions = || list_versions(&machine.client, &machine.org, &secret).unwrap();
+    let edit = |args: &[&str], stdin: &str| printed(&token, &[&["secret", "edit", &id], args].concat(), stdin).1;
+
+    assert_eq!(edit(&["--value"], "second"), CHANGED_TOO);
+    let (cipher, count) = (entry.get(), versions().len());
+    assert_eq!(cipher["passwordHistory"].as_array().unwrap().len(), 1);
+
+    assert_eq!(edit(&["--value"], "second"), SAME_VALUE);
+    assert_eq!((entry.get(), versions().len()), (cipher.clone(), count));
+
+    // The name changes all the same
+    assert_eq!(edit(&["--name", "DB_PASS", "--value"], "second"), SAME_VALUE);
+    let read = get_secret(&admin.client, org, &secret).unwrap();
+    assert_eq!((read.name.as_str(), read.value.as_deref()), ("DB_PASS", Some("second")));
+    assert_eq!((entry.get(), versions().len()), (cipher.clone(), count));
+
+    // A rollback to a version with the current value sends nothing
+    assert_eq!(edit(&["--value"], "third"), CHANGED_TOO);
+    assert_eq!(edit(&["--value"], "second"), CHANGED_TOO);
+    let current = versions().into_iter().find(|version| version.value.as_deref() == Some("second")).unwrap();
+    let (cipher, count) = (entry.get(), versions().len());
+    assert_eq!(cipher["passwordHistory"].as_array().unwrap().len(), 3);
+    let rolled = printed(&token, &["secret", "rollback", &id, &current.id], "");
+    assert_eq!(rolled, (String::new(), NOTHING_RESTORED.to_owned()));
+    assert_eq!((entry.get(), versions().len()), (cipher, count));
 }
 
 #[test]

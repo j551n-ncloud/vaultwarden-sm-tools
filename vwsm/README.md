@@ -581,8 +581,21 @@ They change the vault entry too only if all of these conditions apply:
 | The new value is not empty and has one line. |
 | The machine account can write every other secret that is connected to the same password. |
 
-The server cannot read the values, so it compares the encrypted text.
-`vwsm` encrypts each value again. The same password as before therefore also counts as a new value.
+The server cannot read the values, so `vwsm` compares them.
+If the new value is the stored value, `vwsm secret edit` does not write the value or the vault entry.
+It still changes the name. For a connected secret, it prints this text on stderr:
+
+```text
+The value is the same as before, so the vault entry was not written.
+```
+
+If the version has the current value, `vwsm secret rollback` changes nothing and prints this text:
+
+```text
+The secret has the value of this version already. Nothing was restored.
+```
+
+A server without support for `valueChanged` ignores this mark from `secret edit` and writes the value again.
 
 CAUTION: The vault entry keeps only the last 5 old passwords.
 A machine that changes a password many times removes the older ones.

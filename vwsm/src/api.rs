@@ -490,6 +490,10 @@ pub enum Vault {
     NotConnected,
     Changed,
     NotChanged,
+    /// Connected, and the new value is the stored one, so neither was written
+    SameValue,
+    /// A rollback to the current value, so nothing was sent
+    NothingToRestore,
 }
 
 impl Vault {
@@ -502,6 +506,16 @@ impl Vault {
             Self::NotConnected
         }
     }
+}
+
+/// Whether the secret stores this value already. One which can't be read counts as another one. The time the comparison
+/// takes only depends on the lengths, not on how much of the values is equal.
+fn is_stored(secret: &Value, org_key: &SymmetricCryptoKey, value: &str) -> bool {
+    let Some(Ok(stored)) = secret["value"].as_str().map(|stored| decrypt(stored, org_key)) else {
+        return false;
+    };
+    let difference = stored.bytes().zip(value.bytes()).fold(0, |difference, (a, b)| difference | (a ^ b));
+    stored.len() == value.len() && std::hint::black_box(difference) == 0
 }
 
 pub struct Org {
@@ -1315,7 +1329,9 @@ impl SecretList {
 /// Only sends what changes, so it can't undo what somebody else changes at the same time. With `if_revision`, the server
 /// refuses it with 409 if the secret was changed since then.
 ///
-/// A new value is also for the connected vault entry, which needs the secret to be read first.
+/// A new value is also for the connected vault entry, which needs the secret to be read first. The same value again is
+/// marked with `valueChanged: false`, so that it doesn't push older values out of the history of the secret and of the
+/// entry. The server can't see that itself, since every encryption looks different.
 pub fn edit_secret(
     client: &Client,
     org: &Org,
@@ -1325,6 +1341,8 @@ pub fn edit_secret(
     if_revision: Option<DateTime<Utc>>,
 ) -> Result<Vault> {
     let mut body = json!({});
+    let mut is_same = false;
+    let mut read_revision = None;
     if let Some(name) = name {
         body["key"] = encrypt(name, &org.key)?.into();
     }
@@ -1335,12 +1353,22 @@ pub fn edit_secret(
         if let Some(password) = vault_password(&secret, &org.key, value)? {
             body["vaultPassword"] = password;
         }
+        is_same = is_stored(&secret, &org.key, value);
+        if is_same {
+            body["valueChanged"] = false.into();
+            read_revision = secret["revisionDate"].as_str().map(str::to_owned);
+        }
     }
-    if let Some(revision) = if_revision {
-        body["lastKnownRevisionDate"] = format_date(revision).into();
+    // Without one of the caller: the value which was compared must still be the stored one
+    if let Some(revision) = if_revision.map(format_date).or(read_revision) {
+        body["lastKnownRevisionDate"] = revision.into();
     }
     let answer = client.put(&format!("/api/secrets/{id}"), &body)?;
-    Ok(value.map_or(Vault::NotConnected, |_| Vault::from_answer(&answer)))
+    Ok(match value.map(|_| Vault::from_answer(&answer)) {
+        Some(Vault::NotChanged) if is_same => Vault::SameValue,
+        Some(vault) => vault,
+        None => Vault::NotConnected,
+    })
 }
 
 /// Moves it to the trash.
@@ -1378,16 +1406,18 @@ pub fn list_versions(client: &Client, org: &Org, id: &Uuid) -> Result<Vec<Versio
 }
 
 /// Makes the value of that version the current one again, also in the connected vault entry if the server allows that.
+/// Nothing is sent if it is the current one already.
 pub fn restore_version(client: &Client, org: &Org, id: &Uuid, version: &Uuid) -> Result<Vault> {
     let mut body = json!({ "versionId": version });
     let secret = client.get(&format!("/api/secrets/{id}"))?;
-    if secret["vaultEntry"]["mayChange"] == true {
-        // A version never changes, so this is the value the server restores
-        let wanted = version.to_string();
-        let value = list_versions(client, org, id)?.into_iter().find(|v| v.id == wanted).and_then(|v| v.value);
-        if let Some(value) = value
-            && let Some(password) = vault_password(&secret, &org.key, &value)?
-        {
+    // A version never changes, so this is the value the server restores
+    let wanted = version.to_string();
+    let value = list_versions(client, org, id)?.into_iter().find(|v| v.id == wanted).and_then(|v| v.value);
+    if let Some(value) = value {
+        if is_stored(&secret, &org.key, &value) {
+            return Ok(Vault::NothingToRestore);
+        }
+        if let Some(password) = vault_password(&secret, &org.key, &value)? {
             body["vaultPassword"] = password;
         }
     }
@@ -1810,10 +1840,63 @@ mod tests {
         let password = requests[2].1["vaultPassword"]["password"].as_str().unwrap();
         assert_eq!(decrypt(password, &own).unwrap(), "wanted");
 
-        // Without the switch, the versions aren't needed
-        let (client, server) = ok(&[secret(&org, "old", false, Value::Null), json!({ "connected": true })]);
+        // Without the switch, nothing goes to the entry
+        let versions = json!({ "data": [version_json(version, "wanted")] });
+        let (client, server) = ok(&[secret(&org, "old", false, Value::Null), versions, json!({ "connected": true })]);
         assert_eq!(restore_version(&client, &org, &id, &version).unwrap(), Vault::NotChanged);
-        assert_eq!(server.join().unwrap()[1].1, json!({ "versionId": version }));
+        assert_eq!(server.join().unwrap()[2].1, json!({ "versionId": version }));
+    }
+
+    #[test]
+    fn the_same_value_is_not_written_again() {
+        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
+        let read = || {
+            let mut read = secret(&org, "same", false, entry(&org, Some(&own), None, true));
+            read["revisionDate"] = "2026-12-30T00:00:00.000001Z".into();
+            read
+        };
+        let answer = |connected| json!({ "vaultEntryChanged": false, "connected": connected });
+        for (connected, expected) in [(true, Vault::SameValue), (false, Vault::NotConnected)] {
+            let (client, server) = ok(&[read(), answer(connected)]);
+            let vault = edit_secret(&client, &org, &id, Some("NEW_NAME"), Some("same"), None).unwrap();
+            assert_eq!(vault, expected);
+            let body = &server.join().unwrap()[1].1;
+            assert_eq!(body["valueChanged"], false);
+            // If somebody else changes the value in between, the server refuses instead of keeping theirs silently
+            assert_eq!(body["lastKnownRevisionDate"], "2026-12-30T00:00:00.000001Z");
+            assert_eq!(decrypt(body["key"].as_str().unwrap(), &org.key).unwrap(), "NEW_NAME");
+            // An older server ignores `valueChanged` and gets everything as before
+            assert!(body["value"].is_string() && body["vaultPassword"].is_object(), "{body}");
+        }
+
+        // The revision of the caller counts, and an older server which did change the entry is believed
+        let (client, server) = ok(&[read(), json!({ "vaultEntryChanged": true, "connected": true })]);
+        let seen: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(edit_secret(&client, &org, &id, None, Some("same"), Some(seen)).unwrap(), Vault::Changed);
+        assert_eq!(server.join().unwrap()[1].1["lastKnownRevisionDate"], format_date(seen));
+
+        // Another value, one which only starts the same, and a stored one which can't be decrypted are written
+        let mut broken = read();
+        broken["value"] = "2.x".into();
+        for (read, value) in [(read(), "other"), (read(), "sam"), (read(), "same "), (broken, "same")] {
+            let (client, server) = ok(&[read, answer(true)]);
+            assert_eq!(edit_secret(&client, &org, &id, None, Some(value), None).unwrap(), Vault::NotChanged);
+            let body = &server.join().unwrap()[1].1;
+            assert_eq!(body.get("valueChanged"), None, "{value:?}");
+            assert_eq!(body.get("lastKnownRevisionDate"), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_rollback_to_the_current_value_sends_nothing() {
+        let (org, id, version) = (org(), Uuid::from_u128(1), Uuid::from_u128(2));
+        let versions = json!({ "data": [{
+            "id": version, "value": encrypt("same", &org.key).unwrap(), "versionDate": "2026-12-31T00:00:00Z",
+        }] });
+        // Only two answers, so a third request would fail
+        let (client, server) = ok(&[secret(&org, "same", false, entry(&org, None, None, true)), versions]);
+        assert_eq!(restore_version(&client, &org, &id, &version).unwrap(), Vault::NothingToRestore);
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     #[test]
