@@ -112,7 +112,7 @@ enum SecretCommand {
         #[arg(long, value_name = "DATE")]
         if_revision: Option<DateTime<Utc>>,
     },
-    /// List the old values the server kept: id, date and editor, but not the values
+    /// List the old values the server kept: id and date, but not the values. The server names no editor to a machine
     Versions {
         id: Uuid,
     },

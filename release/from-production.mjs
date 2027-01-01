@@ -92,7 +92,7 @@ async function flags(account, org) {
 }
 
 test("the new image on the data of the production image", { timeout: 900_000 }, async (t) => {
-  let anna, ben, org, unused, before, token, writer, shared, personal;
+  let anna, ben, org, unused, resting, restingToken, before, token, writer, shared, personal;
   const secrets = {};
   // Each step needs what the ones before it have done
   let failed = false;
@@ -114,8 +114,12 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
   await step("The production image makes the data", async () => {
     await start(production);
     // It has no switch
-    anna = await signUp("Anna", { orgs: ["Homelab", "Unused"], secretsManager: false });
-    [org, unused] = anna.orgs;
+    anna = await signUp("Anna", { orgs: ["Homelab", "Unused", "Resting"], secretsManager: false });
+    [org, unused, resting] = anna.orgs;
+    // Uses the Secrets Manager, and is switched off later
+    const web = await resting.createProject("web");
+    secrets.resting = await resting.createSecret(web, "RESTING", "resting value");
+    restingToken = await resting.createToken(await resting.createMachine("ci", { [web]: "read" }), "ci");
     const apps = await org.createProject("Apps");
     const grafana = await org.createProject("Apps/grafana");
     secrets.plain = await org.createSecret(apps, "PLAIN", "plain value");
@@ -167,7 +171,7 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
   await step("The database is sound, and nobody has new access", () => {
     assert.deepEqual(query("PRAGMA integrity_check"), [{ integrity_check: "ok" }]);
     assert.deepEqual(query("PRAGMA foreign_key_check"), []);
-    assert.deepEqual(query("SELECT org_uuid FROM sm_organizations"), [{ org_uuid: org.id }]);
+    assert.deepEqual(query("SELECT org_uuid FROM sm_organizations ORDER BY org_uuid"), [org.id, resting.id].sort().map((id) => ({ org_uuid: id })));
     for (const table of ["sm_user_access_policies", "sm_group_access_policies"]) {
       assert.deepEqual(query(`SELECT count(*) AS n FROM ${table}`), [{ n: 0 }], table);
     }
@@ -177,11 +181,13 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
   await step("Back to the production image and forward again, every connection counts as before", async () => {
     await start(ours);
     await anna.login();
-    // Like the web vault does for the changed personal entry, so that both are in sync before
+    // Like the web vault does for the changed entries, so that both are in sync before
+    await org.connect(secrets.fromOrgEntry, shared);
     await org.connect(secrets.fromOwnEntry, personal);
     const links = async () => [await org.linkState(secrets.fromOrgEntry), await org.linkState(secrets.fromOwnEntry)];
     const counted = await links();
     assert.deepEqual(counted, ["synced", "synced"]);
+    await resting.switchSecretsManager(false);
     assert.equal(lines(stop(), /panicked|\[ERROR\]/), "");
 
     await start(production);
@@ -191,18 +197,26 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     await personal.edit({ password: "mail pass, third" });
     await org.connect(secrets.fromOwnEntry, personal);
     await org.connect(secrets.fromOrgEntry, shared);
+    // An organization which starts to use the Secrets Manager now. The production image has no switch
+    await unused.createProject("started");
+    // And knows nothing of the one which was switched off
+    assert.equal(vwsm(restingToken, "secret", "get", secrets.resting), "resting value");
     assert.equal(lines(stop(), /panicked/), "");
 
     await start(ours);
     await anna.login();
     assert.deepEqual(await links(), counted);
+    assert.deepEqual(await resting.secretsManagerSwitch(), { enabled: false }, "the one which was switched off");
+    assert.deepEqual(await unused.secretsManagerSwitch(), { enabled: true }, "the one which started to use it");
     assert.equal(vwsm(token, "secret", "get", secrets.fromOrgEntry), "db pass, rotated");
     assert.equal(vwsm(token, "secret", "get", secrets.fromOwnEntry), "mail pass, third");
     assert.equal((await shared.read()).password, "db pass, rotated");
     await personal.edit({ password: "mail pass, fourth" });
     assert.equal(await org.linkState(secrets.fromOwnEntry), "vaultChanged");
     assert.equal(lines(stop(), /panicked|\[ERROR\]/), "");
-    assert.deepEqual(query("SELECT count(*) AS n FROM sm_secret_links WHERE owner_member_uuid IS NOT NULL"), [{ n: 2 }]);
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_secret_links WHERE owner_member_uuid IS NOT NULL"), [{ n: 1 }]);
+    // The connection to the personal entry, and for whom it was made
+    assert.deepEqual(query("SELECT secret_uuid, member_uuid IS NOT NULL AS counts FROM sm_personal_links"), [{ secret_uuid: secrets.fromOwnEntry, counts: 1 }]);
   });
 
   // A run of its own, since the server logs refusals as errors
@@ -213,7 +227,8 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     assert.equal(vwsm(token, "secret", "get", secrets.plain), "plain value");
     assert.throws(() => vwsm(token, "secret", "get", secrets.hidden), /404/);
     await assert.rejects(ben.account.get(`api/secrets/${secrets.plain}`), { status: 404 });
-    await assert.rejects(anna.get(`api/organizations/${unused.id}/projects`), { status: 404 });
+    await assert.rejects(anna.get(`api/organizations/${resting.id}/projects`), { status: 404 });
+    assert.throws(() => vwsm(restingToken, "secret", "get", secrets.resting), /Invalid access token/);
     const log = stop();
     assert.equal(lines(log, /panicked/), "");
   });

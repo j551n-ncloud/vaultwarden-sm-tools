@@ -156,6 +156,7 @@ CAUTION: The first start of our image changes the database. Make a backup before
 12. Keep the copy of the data folder until you are sure that you do not go back.
 
 The released image of this fork does not know the switch of an organization, or access for members and groups.
+While it runs, an organization that was switched off behaves as switched on again.
 It also does not store who made a connection to a personal entry, and our new image repairs this when it starts.
 
 The Secrets Manager is off until an Owner switches it on for an organization.

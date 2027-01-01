@@ -137,7 +137,9 @@ test("a member with write changes, but moves nothing to where they can't write",
   await ben.org.editSecret(own, { value: "second", project: projects.api });
   assert.deepEqual(await org.secret(own), { name: "OWN", value: "second", note: "", project: "api" });
   const [version] = await ben.org.versions(own);
-  assert.equal(version.editorOrganizationUserId, ben.id);
+  // Who replaced it is only for Owners and Admins
+  assert.deepEqual([version.editorOrganizationUserId, version.editorServiceAccountId], [null, null]);
+  assert.equal((await org.versions(own))[0].editorOrganizationUserId, ben.id);
   await ben.org.restoreVersion(own, version.id);
   assert.equal((await org.secret(own)).value, "first");
   assert.equal(await ben.org.deleteSecret(own), null);

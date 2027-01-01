@@ -251,6 +251,7 @@ vaultTests(olive)("an Owner switches on, and off with a question", {}, async (pa
   const question = dialog(page, "Switch off Secrets Manager?");
   await button(page, "Switch off Secrets Manager").click();
   assert.match(await question.innerText(), /machine accounts/i);
+  assert.match(await question.innerText(), /When you switch it on again, the same access tokens work again\./);
   await button(question, "Cancel").click();
   await question.waitFor({ state: "detached" });
   assert.deepEqual(await bakery.secretsManagerSwitch(), { enabled: true });
@@ -357,7 +358,7 @@ test("switching to an organization which is off asks nothing of it", { timeout: 
   await eventually(() => asked.some((path) => path.includes(lit.id)), true);
 
   const switcher = page.locator("org-switcher");
-  const target = switcher.getByText("Dark", { exact: true });
+  const target = switcher.getByText(/^Dark\b/).first();
   if (!(await target.isVisible())) await switcher.getByRole("button", { name: /toggle|expand/i }).first().click();
   await target.click();
   await offHeading(page).waitFor();
@@ -390,4 +391,25 @@ worldTest("a question which waits asks nothing of an organization which was swit
   await page.waitForTimeout(2_000);
   assert.deepEqual(asked.filter((path) => !path.endsWith("/secrets-manager")), []);
   for (const { entry } of both) assert.equal((await entry.read()).password, "before");
+});
+
+test("an Owner with one organization on finds the one which is off in the switcher, marked", { timeout: 90_000 }, async (context) => {
+  const owner = await signUp("Orsa", { orgs: ["Lively"] });
+  const [lively] = owner.orgs;
+  const sleeping = await owner.createOrg("Sleepy", { secretsManager: false });
+  const page = await newPage();
+  context.after(() => page.context().close());
+  await login(page, owner);
+  await toVault(page);
+  await open(page, lively, "secrets");
+
+  const switcher = page.locator("org-switcher");
+  const entry = switcher.getByRole("link", { name: /Sleepy/ }).or(switcher.getByRole("button", { name: /Sleepy/ })).first();
+  if (!(await entry.isVisible())) await switcher.getByRole("button", { name: /toggle|expand/i }).first().click();
+  await entry.waitFor();
+  assert.match(await entry.textContent(), /\boff\b/i);
+  await entry.click();
+  await page.waitForURL((url) => url.hash.startsWith(`#/sm/${sleeping.id}`));
+  await offHeading(page).waitFor();
+  assert.deepEqual(page.problems, []);
 });

@@ -465,7 +465,10 @@ fn history_management_and_events() {
     }
     edit_secret(&agent.client, &agent.org, &secret, Some("RENAMED"), None, None).unwrap();
     assert_eq!(values(), ["value-2", "value-1"]);
-    assert_eq!(versions()[0].editor.as_deref(), Some(format!("machine {agent_id}").as_str()));
+    // Who replaced a value is only told to Owners and Admins
+    assert_eq!(versions()[0].editor, None);
+    let seen = list_versions(&admin.client, org, &secret).unwrap();
+    assert_eq!(seen[0].editor.as_deref(), Some(format!("machine {agent_id}").as_str()));
 
     // The list has the ids but none of the values
     let first = versions().pop().unwrap();

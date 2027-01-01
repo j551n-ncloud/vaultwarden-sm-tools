@@ -265,10 +265,10 @@ vaultTests(reader.account)("a member with read sees only their project and chang
   await eventually(() => names(page), ["MINE"]);
   assert.equal(await button(main(page), "New secret").count(), 0);
   assert.equal(await main(page).getByRole("checkbox").count(), 0);
-  await navigation(page).getByRole("link", { name: "Trash" }).waitFor();
   // The projects are in the navigation once they are loaded, before that "other" could not be there either
   await navigation(page).getByRole("link", { name: "mine", exact: true }).waitFor();
-  for (const name of ["Machine accounts", "Event logs"]) {
+  // No trash for somebody who can write no project, and could restore nothing
+  for (const name of ["Trash", "Machine accounts", "Event logs"]) {
     assert.equal(await navigation(page).getByRole("link", { name }).count(), 0, name);
   }
   assert.equal(await navigation(page).getByRole("link", { name: "other", exact: true }).count(), 0);
