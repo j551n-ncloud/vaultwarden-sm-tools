@@ -1,0 +1,388 @@
+// What members and groups can do with the access to a project, and above all what they can't. Only the API, without a
+// page. The server needs ORG_GROUPS_ENABLED and ORG_EVENTS_ENABLED.
+
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { machineLogin, request, signUp } from "./helpers.mjs";
+
+const alice = await signUp("Alice", { orgs: [] });
+
+/** Each test has an organization of its own, with a secret in each of its projects. */
+async function setUp(...names) {
+  const org = await alice.createOrg("Persons");
+  const projects = {};
+  const secrets = {};
+  for (const name of names) {
+    projects[name] = await org.createProject(name);
+    secrets[name] = await org.createSecret(projects[name], name.toUpperCase(), `value of ${name}`);
+  }
+  return { org, projects, secrets };
+}
+
+const refused = (promise, status = 404) => assert.rejects(promise, { status });
+
+/** What a refused call could have changed, as the Owner sees it. */
+async function state(org) {
+  const secrets = {};
+  for (const { id } of await org.listSecrets()) secrets[id] = { ...(await org.secret(id)), history: await org.history(id) };
+  return { secrets, trash: await org.trash(), projects: await org.projects() };
+}
+
+/** What the server logged for this account. */
+const eventsOf = async (org, account) => (await org.events()).filter(({ actingUserId }) => actingUserId === account.userId);
+
+/** Nothing of any project, neither in lists nor alone. */
+async function assertNothing(member, projects, secrets) {
+  assert.deepEqual(await member.org.projects(), []);
+  assert.deepEqual(await member.org.listSecrets(), []);
+  for (const id of Object.values(projects)) await refused(member.account.get(`api/projects/${id}/secrets`));
+  for (const id of Object.values(secrets)) {
+    await refused(member.org.secretJson(id));
+    await refused(member.org.versions(id));
+  }
+  assert.equal(await member.account.secretsManager(member.org), false);
+}
+
+test("a member without an entry reads nothing, and with one only that project", async () => {
+  const { org, projects, secrets } = await setUp("mine", "other");
+  const ben = await org.addMember("Ben");
+  await assertNothing(ben, projects, secrets);
+  await refused(ben.org.trash());
+
+  await org.giveAccess(projects.mine, { member: ben.id });
+  assert.deepEqual(await ben.org.projects(), ["mine"]);
+  assert.deepEqual((await ben.org.listSecrets()).map(({ id }) => id), [secrets.mine]);
+  await refused(ben.account.get(`api/projects/${projects.other}/secrets`));
+  await refused(ben.org.secretJson(secrets.other));
+  await refused(ben.org.versions(secrets.other));
+  // A secret without a project is for Owners and Admins
+  const loose = await org.createSecret(null, "LOOSE", "x");
+  await refused(ben.org.secretJson(loose));
+});
+
+test("a member with read reads and changes nothing", async () => {
+  const { org, projects, secrets } = await setUp("web");
+  await org.editSecret(secrets.web, { value: "second" });
+  const trashed = await org.createSecret(projects.web, "TRASHED", "x");
+  assert.equal(await org.deleteSecret(trashed), null);
+  const ben = await org.addMember("Ben");
+  await org.giveAccess(projects.web, { member: ben.id });
+
+  const secret = await ben.org.secretJson(secrets.web);
+  assert.equal(ben.org.open(secret.value), "second");
+  assert.deepEqual([secret.read, secret.write, secret.link, secret.connected], [true, false, null, false]);
+  assert.ok(!("valueFromVault" in secret) && !("vaultEntry" in secret), "Only for others");
+  const [version] = await ben.org.versions(secrets.web);
+  assert.ok(!("fromVault" in version));
+  assert.ok((await eventsOf(org, ben.account)).some(({ type, secretId }) => type === 2100 && secretId === secrets.web));
+
+  const [before, events] = [await state(org), await eventsOf(org, ben.account)];
+  await refused(ben.org.createSecret(projects.web, "NEW", "x"));
+  for (const change of [{ value: "x" }, { name: "X" }, { note: "x" }, { project: projects.web }, { project: null }]) {
+    await refused(ben.org.editSecret(secrets.web, change));
+  }
+  await refused(ben.org.restoreVersion(secrets.web, version.id));
+  assert.equal(await ben.org.deleteSecret(secrets.web), "access denied");
+  await refused(ben.org.restoreSecrets(trashed));
+  assert.deepEqual(await ben.org.trash(), []);
+  assert.deepEqual(await state(org), before);
+  assert.deepEqual(await eventsOf(org, ben.account), events);
+});
+
+test("a member with write changes, but moves nothing to where they can't write", async () => {
+  const { org, projects, secrets } = await setUp("web", "api", "readonly", "none");
+  const ben = await org.addMember("Ben");
+  await org.giveAccess(projects.web, { member: ben.id }, "write");
+  await org.giveAccess(projects.api, { member: ben.id }, "write");
+  await org.giveAccess(projects.readonly, { member: ben.id });
+
+  const before = await state(org);
+  for (const project of [projects.readonly, projects.none, null]) {
+    await refused(ben.org.editSecret(secrets.web, { project }));
+    await refused(ben.org.editSecret(secrets.web, { value: "moved", project }));
+    await refused(ben.org.createSecret(project, "NEW", "x"));
+  }
+  await refused(ben.org.createSecret(projects.web, "TWO", "x", "", { projectIds: [projects.web, projects.api] }));
+  await refused(ben.org.editSecret(secrets.readonly, { project: projects.web }));
+  await refused(ben.org.editSecret(secrets.none, { project: projects.web }));
+  assert.deepEqual(await state(org), before);
+
+  const own = await ben.org.createSecret(projects.web, "OWN", "first");
+  await ben.org.editSecret(own, { value: "second", project: projects.api });
+  assert.deepEqual(await org.secret(own), { name: "OWN", value: "second", note: "", project: "api" });
+  const [version] = await ben.org.versions(own);
+  assert.equal(version.editorOrganizationUserId, ben.id);
+  await ben.org.restoreVersion(own, version.id);
+  assert.equal((await org.secret(own)).value, "first");
+  assert.equal(await ben.org.deleteSecret(own), null);
+  await ben.org.restoreSecrets(own);
+  assert.equal((await org.secret(own)).project, "api");
+});
+
+test("a connected secret is read only for a member with write", async () => {
+  const { org, projects, secrets } = await setUp("web", "api");
+  const ben = await org.addMember("Ben");
+  for (const project of Object.values(projects)) await org.giveAccess(project, { member: ben.id }, "write");
+  const entry = await alice.createEntry("Database", { org, password: "from the vault" });
+  await org.connect(secrets.web, entry);
+  // A connection to the personal entry of an Admin who is a User now does not count, and is read only all the same
+  const dora = await org.addMember("Dora", { type: 1 });
+  const personal = await dora.account.createEntry("Personal", { password: "private" });
+  await dora.org.connect(secrets.api, personal);
+  await org.setRole(dora.id, 2);
+  assert.equal(await org.link(secrets.api), null);
+
+  const before = await state(org);
+  for (const id of [secrets.web, secrets.api]) {
+    const secret = await ben.org.secretJson(id);
+    assert.deepEqual([secret.write, secret.link, secret.connected], [false, null, true]);
+    for (const change of [{ value: "x" }, { name: "X" }, { note: "x" }, { project: projects.api }, { project: projects.web }]) {
+      await refused(ben.org.editSecret(id, change));
+    }
+    const [version] = await ben.org.versions(id);
+    await refused(ben.org.restoreVersion(id, version.id));
+    assert.equal(await ben.org.deleteSecret(id), "access denied");
+  }
+  assert.deepEqual(await state(org), before);
+
+  // Nor out of the trash
+  assert.equal(await org.deleteSecret(secrets.web), null);
+  assert.deepEqual(await ben.org.trash(), []);
+  await refused(ben.org.restoreSecrets(secrets.web));
+  assert.deepEqual(await org.trash(), ["WEB"]);
+});
+
+test("a member can't connect or disconnect", async () => {
+  const { org, projects, secrets } = await setUp("web");
+  const ben = await org.addMember("Ben");
+  await org.giveAccess(projects.web, { member: ben.id }, "write");
+  const entry = await ben.account.createEntry("Own", { password: "x" });
+  const { revisionDate } = await ben.account.get(`api/ciphers/${entry.id}`);
+  const link = { cipherId: entry.id, field: "password", fieldName: null, cipherRevisionDate: revisionDate };
+
+  const before = await state(org);
+  for (const raw of [{ link }, { link: null }]) {
+    await refused(ben.org.createSecret(projects.web, "LINKED", "x", "", raw), 400);
+    await refused(ben.org.editSecret(secrets.web, { value: "x", raw }), 400);
+  }
+  const vaultPassword = { password: ben.org.seal("x"), lastKnownRevisionDate: revisionDate };
+  await refused(ben.org.editSecret(secrets.web, { value: "x", raw: { vaultPassword } }), 400);
+  assert.deepEqual(await state(org), before);
+});
+
+test("revoked, accepted and removed members have nothing, directly and through a group", async () => {
+  const { org, projects, secrets } = await setUp("direct", "group");
+  const revoked = await org.addMember("Ben");
+  const removed = await org.addMember("Cara");
+  const accepted = await org.addMember("Dan", { confirm: false });
+  const group = await org.createGroup("Developers", [revoked.id, removed.id, accepted.id]);
+  await org.giveAccess(projects.group, { group });
+  for (const member of [revoked, removed, accepted]) await org.giveAccess(projects.direct, { member: member.id }, "write");
+  for (const member of [revoked, removed]) {
+    assert.deepEqual(await member.org.projects(), ["direct", "group"]);
+    assert.equal(await member.account.secretsManager(org), true);
+  }
+
+  await org.revokeMember(revoked.id);
+  await org.removeMember(removed.id);
+  const before = await state(org);
+  for (const member of [revoked, removed, accepted]) {
+    await assertNothing(member, projects, secrets);
+    await refused(member.org.editSecret(secrets.direct, { value: "x" }));
+    await refused(member.org.createSecret(projects.direct, "NEW", "x"));
+  }
+  assert.deepEqual(await state(org), before);
+});
+
+test("access through a group ends with the group, or when the member leaves it", async () => {
+  const { org, projects, secrets } = await setUp("web", "api");
+  const ben = await org.addMember("Ben");
+  const deleted = await org.createGroup("Deleted", [ben.id]);
+  const left = await org.createGroup("Left", [ben.id]);
+  await org.giveAccess(projects.web, { group: deleted }, "write");
+  await org.giveAccess(projects.api, { group: left }, "write");
+  assert.deepEqual(await ben.org.projects(), ["api", "web"]);
+
+  await org.deleteGroup(deleted);
+  await refused(ben.org.secretJson(secrets.web));
+  await refused(ben.org.editSecret(secrets.web, { value: "x" }));
+  assert.deepEqual((await org.access(projects.web)).groups, {});
+
+  await org.removeFromGroup(left, ben.id);
+  await assertNothing(ben, projects, secrets);
+  // The entry of the group stays
+  assert.deepEqual((await org.access(projects.api)).groups, { [left]: "write" });
+});
+
+test("members and Admins of another organization have nothing, and can't be named", async () => {
+  const { org, projects, secrets } = await setUp("web");
+  const eve = await signUp("Eve", { orgs: ["Elsewhere"] });
+  eve.userId = (await eve.get("api/accounts/profile")).id;
+  const [elsewhere] = eve.orgs;
+  const frank = await elsewhere.addMember("Frank");
+  const own = await elsewhere.createProject("own");
+  await elsewhere.giveAccess(own, { member: frank.id }, "write");
+  const theirGroup = await elsewhere.createGroup("Theirs", [frank.id]);
+
+  const before = await state(org);
+  for (const account of [eve, frank.account]) {
+    const there = org.as(account);
+    assert.deepEqual(await there.projects(), []);
+    assert.deepEqual(await there.listSecrets(), []);
+    await refused(account.get(`api/projects/${projects.web}/secrets`));
+    await refused(account.get(`api/projects/${projects.web}/granted-policies`));
+    await refused(there.secretJson(secrets.web));
+    await refused(there.versions(secrets.web));
+    await refused(there.trash());
+    await refused(there.createSecret(projects.web, "NEW", "x"));
+    await refused(there.editSecret(secrets.web, { value: "x" }));
+    await refused(there.setAccess(projects.web));
+    assert.equal(await there.deleteSecret(secrets.web), "access denied");
+    assert.equal(await account.secretsManager(org), false);
+  }
+  await refused(org.setAccess(projects.web, { members: { [frank.id]: "read" } }));
+  await refused(org.setAccess(projects.web, { groups: { [theirGroup]: "read" } }));
+  assert.deepEqual(await org.access(projects.web).then(({ members, groups }) => [members, groups]), [{}, {}]);
+  assert.deepEqual(await state(org), before);
+});
+
+test("machine accounts and members reach no route for Owners and Admins", async () => {
+  const { org, projects } = await setUp("web");
+  const ben = await org.addMember("Ben");
+  await org.giveAccess(projects.web, { member: ben.id }, "write");
+  const machine = await org.createMachine("ci", { [projects.web]: "write" });
+  const bearer = await machineLogin(await org.createToken(machine, "ci"));
+
+  const access = `api/projects/${projects.web}/granted-policies`;
+  const entries = { userGrantedPolicyRequests: [], groupGrantedPolicyRequests: [] };
+  await refused(request("GET", access, { bearer }), 401);
+  await refused(request("PUT", access, { bearer, json: entries }), 401);
+
+  const trashed = await org.createSecret(projects.web, "TRASHED", "x");
+  assert.equal(await org.deleteSecret(trashed), null);
+  const before = [await state(org), await org.machines(), await org.access(projects.web)];
+  const name = { name: ben.org.seal("x") };
+  const sealed = ben.org.seal("x");
+  const token = { name: sealed, encryptedPayload: sealed, key: sealed, expireAt: null };
+  const account = `api/service-accounts/${machine}`;
+  const organization = `api/organizations/${org.id}`;
+  const routes = [
+    ["GET", access], ["PUT", access, entries],
+    ["POST", `${organization}/projects`, name], ["PUT", `api/projects/${projects.web}`, name],
+    ["GET", `${organization}/service-accounts`], ["POST", `${organization}/service-accounts`, name],
+    ["PUT", account, name],
+    ["GET", `${account}/granted-policies`], ["PUT", `${account}/granted-policies`, { projectGrantedPolicyRequests: [] }],
+    ["GET", `${account}/access-tokens`], ["POST", `${account}/access-tokens`, token],
+    ["POST", `${account}/access-tokens/revoke`, { ids: [randomUUID()] }],
+    ["GET", `${organization}/sm-events`],
+    ["POST", `api/secrets/${org.id}/trash/empty`, [{ id: trashed, revisionDate: new Date().toISOString() }]],
+  ];
+  for (const [method, path, json] of routes) {
+    await assert.rejects(ben.account.call(method, path, json), { status: 404 }, `${method} ${path}`);
+  }
+  for (const [path, id] of [["projects", projects.web], ["service-accounts", machine]]) {
+    const { data } = await ben.account.post(`api/${path}/delete`, [id]);
+    assert.deepEqual(data.map(({ error }) => error), ["access denied"], path);
+  }
+  assert.deepEqual([await state(org), await org.machines(), await org.access(projects.web)], before);
+});
+
+test("a member sees and restores in the trash only what they could change", async () => {
+  const { org, projects, secrets } = await setUp("web", "readonly");
+  const ben = await org.addMember("Ben");
+  await org.giveAccess(projects.web, { member: ben.id }, "write");
+  await org.giveAccess(projects.readonly, { member: ben.id });
+  const connected = await org.createSecret(projects.web, "CONNECTED", "x");
+  await org.connect(connected, await alice.createEntry("Entry", { org, password: "x" }));
+  for (const id of [secrets.web, secrets.readonly, connected]) assert.equal(await org.deleteSecret(id), null);
+
+  assert.deepEqual(await ben.org.trash(), ["WEB"]);
+  // One which is not theirs restores none
+  for (const other of [secrets.readonly, connected, randomUUID()]) await refused(ben.org.restoreSecrets(secrets.web, other));
+  assert.deepEqual(await org.trash(), ["CONNECTED", "WEB", "READONLY"]);
+  await refused(ben.account.post(`api/secrets/${org.id}/trash/empty`, [{ id: secrets.web, revisionDate: new Date().toISOString() }]));
+  await ben.org.restoreSecrets(secrets.web);
+  assert.deepEqual(await org.trash(), ["CONNECTED", "READONLY"]);
+});
+
+test("the level is the highest one, and entries go with their member, group or project", async () => {
+  const { org, projects, secrets } = await setUp("web", "api");
+  const ben = await org.addMember("Ben");
+  const cara = await org.addMember("Cara");
+  const readers = await org.createGroup("Readers", [ben.id]);
+  const writers = await org.createGroup("Writers", [ben.id]);
+  const level = async () => (await ben.org.secretJson(secrets.web)).write;
+
+  await org.giveAccess(projects.web, { member: ben.id });
+  await org.giveAccess(projects.web, { group: readers });
+  assert.equal(await level(), false);
+  await org.giveAccess(projects.web, { group: writers }, "write");
+  assert.equal(await level(), true);
+  await org.takeAccess(projects.web, { group: writers });
+  await org.giveAccess(projects.web, { member: ben.id }, "write");
+  assert.equal(await level(), true);
+
+  // Editing a member or group keeps the entries
+  await org.setRole(ben.id, 2);
+  await org.editGroup(readers, { name: "Renamed" });
+  assert.deepEqual((await org.access(projects.web)).members, { [ben.id]: "write" });
+  assert.deepEqual((await org.access(projects.web)).groups, { [readers]: "read" });
+
+  await org.giveAccess(projects.web, { member: cara.id });
+  await org.giveAccess(projects.api, { member: cara.id });
+  await org.removeMember(cara.id);
+  await org.deleteGroup(readers);
+  assert.deepEqual((await org.access(projects.web)).members, { [ben.id]: "write" });
+  assert.deepEqual((await org.access(projects.web)).groups, {});
+  assert.deepEqual((await org.access(projects.api)).members, {});
+  const { data } = await alice.post("api/projects/delete", [projects.web]);
+  assert.deepEqual(data.map(({ error }) => error), [null]);
+  await assertNothing(ben, { api: projects.api }, secrets);
+});
+
+test("entries are replaced only as a whole and as they were read, and each change is logged", async () => {
+  const { org, projects } = await setUp("web");
+  const ben = await org.addMember("Ben");
+  const group = await org.createGroup("Developers");
+  const changes = async () => (await org.events()).filter(({ type }) => type === 2290).length;
+
+  const { version: old } = await org.access(projects.web);
+  await org.setAccess(projects.web, { members: { [ben.id]: "read" } }, old);
+  assert.equal(await changes(), 1);
+  const now = await org.access(projects.web);
+  await refused(org.setAccess(projects.web, { groups: { [group]: "write" } }, old), 409);
+  assert.deepEqual(await org.access(projects.web), now);
+
+  const path = `api/projects/${projects.web}/granted-policies`;
+  const entry = (grantedId, read = true) => ({ grantedId, read, write: false });
+  const put = (users, groups = []) => alice.put(path, { userGrantedPolicyRequests: users, groupGrantedPolicyRequests: groups });
+  await refused(put([entry(ben.id, false)]), 400);
+  await refused(put([entry(ben.id), entry(ben.id)]), 400);
+  await refused(put([], [entry(group), entry(group)]), 400);
+  await refused(put(Array.from({ length: 501 }, () => entry(randomUUID()))), 400);
+  await refused(put([entry(randomUUID())]), 404);
+  await refused(put([], [entry(randomUUID())]), 404);
+  assert.deepEqual(await org.access(projects.web), now);
+
+  // Nothing changed, no event
+  await org.setAccess(projects.web, { members: { [ben.id]: "read" } });
+  assert.equal(await changes(), 1);
+  await org.setAccess(projects.web, { members: { [ben.id]: "write" }, groups: { [group]: "read" } });
+  assert.equal(await changes(), 3);
+});
+
+test("the first entry gives the Secrets Manager and the last one takes it, and the account syncs again", async () => {
+  const { org, projects } = await setUp("web");
+  const ben = await org.addMember("Ben");
+  assert.equal(await ben.account.secretsManager(org), false);
+  for (const [change, has] of [
+    [() => org.giveAccess(projects.web, { member: ben.id }), true],
+    [() => org.takeAccess(projects.web, { member: ben.id }), false],
+  ]) {
+    const before = await ben.account.revisionDate();
+    await change();
+    assert.equal(await ben.account.secretsManager(org), has);
+    assert.notDeepEqual(await ben.account.revisionDate(), before);
+  }
+});

@@ -97,6 +97,15 @@ class Account {
     this.bearer = answer.access_token;
   }
 
+  /** Whether the profile says that this account has the Secrets Manager of that organization. */
+  async secretsManager(org) {
+    const { organizations } = await this.get("api/accounts/profile");
+    return organizations.find(({ id }) => id === org.id)?.accessSecretsManager ?? false;
+  }
+
+  /** When something of the account changed last, so that its apps sync again. */
+  revisionDate = () => this.get("api/accounts/revision-date");
+
   async createOrg(name) {
     const key = randomBytes(64);
     const { id } = await this.post("api/organizations", {
@@ -230,6 +239,128 @@ class Org {
   seal = (text) => encrypt(this.key, text);
   open = (text) => decrypt(this.key, text);
 
+  /**
+   * The same organization with the session of another account, for example a member: all methods then ask as that one.
+   * It has the key of the organization already, like a confirmed member.
+   */
+  as = (account) => new Org(account, this.id, this.name, this.key);
+
+  /**
+   * Signs up a new account and makes it a member, by default a confirmed User. `type` is as for `invite`. With `confirm`
+   * false it stays accepted. Returns the id of the membership, the account with its `userId`, and `org` to act as it.
+   */
+  async addMember(name, { type = 2, confirm = true } = {}) {
+    const account = await signUp(name, { orgs: [] });
+    const id = await this.owner.invite(this, account, type, { confirm });
+    account.userId = (await account.get("api/accounts/profile")).id;
+    return { id, account, org: this.as(account) };
+  }
+
+  /** `type` as for `invite`. The groups of the member stay. */
+  async setRole(memberId, type) {
+    const path = `api/organizations/${this.id}/users/${memberId}`;
+    const { groups } = await this.owner.get(`${path}?includeGroups=true`);
+    await this.owner.put(path, { type, collections: [], groups, permissions: {} });
+  }
+
+  revokeMember = (memberId) => this.owner.put(`api/organizations/${this.id}/users/${memberId}/revoke`, {});
+  removeMember = (memberId) => this.owner.call("DELETE", `api/organizations/${this.id}/users/${memberId}`);
+
+  // Groups. The server needs ORG_GROUPS_ENABLED, and knows their names.
+
+  async createGroup(name, memberIds = []) {
+    return (await this.owner.post(`api/organizations/${this.id}/groups`, { name, accessAll: false, collections: [], users: memberIds })).id;
+  }
+
+  /** Replaces the name or the members of a group, what isn't given stays. */
+  async editGroup(groupId, { name, memberIds } = {}) {
+    const path = `api/organizations/${this.id}/groups/${groupId}`;
+    const group = await this.owner.get(`${path}/details`);
+    const users = memberIds ?? (await this.owner.get(`${path}/users`));
+    await this.owner.put(path, { name: name ?? group.name, accessAll: group.accessAll, collections: group.collections, users });
+  }
+
+  async addToGroup(groupId, memberId) {
+    const users = await this.owner.get(`api/organizations/${this.id}/groups/${groupId}/users`);
+    await this.editGroup(groupId, { memberIds: [...users, memberId] });
+  }
+
+  async removeFromGroup(groupId, memberId) {
+    const users = await this.owner.get(`api/organizations/${this.id}/groups/${groupId}/users`);
+    await this.editGroup(groupId, { memberIds: users.filter((id) => id !== memberId) });
+  }
+
+  deleteGroup = (groupId) => this.owner.call("DELETE", `api/organizations/${this.id}/groups/${groupId}`);
+
+  // Access of members and groups to a project, "read" or "write" for each id
+
+  async access(projectId) {
+    const answer = await this.owner.get(`api/projects/${projectId}/granted-policies`);
+    const levels = (list, id) => Object.fromEntries(list.map((entry) => [entry[id], entry.write ? "write" : "read"]));
+    return {
+      members: levels(answer.userGrantedPolicies, "organizationUserId"),
+      groups: levels(answer.groupGrantedPolicies, "groupId"),
+      version: answer.accessVersion,
+    };
+  }
+
+  /** Replaces all entries of the project. Without `version`, whatever is there. */
+  async setAccess(projectId, { members = {}, groups = {} } = {}, version) {
+    const requests = (levels) => Object.entries(levels).map(([grantedId, level]) => ({ grantedId, read: true, write: level === "write" }));
+    await this.owner.put(`api/projects/${projectId}/granted-policies`, {
+      userGrantedPolicyRequests: requests(members),
+      groupGrantedPolicyRequests: requests(groups),
+      lastKnownAccessVersion: version,
+    });
+  }
+
+  /** `who` is `{ member: id }` or `{ group: id }`. The other entries stay. */
+  async giveAccess(projectId, who, level = "read") {
+    await this.#changeAccess(projectId, who, level);
+  }
+
+  async takeAccess(projectId, who) {
+    await this.#changeAccess(projectId, who, null);
+  }
+
+  async #changeAccess(projectId, { member, group }, level) {
+    assert.ok((member === undefined) !== (group === undefined), "Either a member or a group");
+    const { version, ...access } = await this.access(projectId);
+    const [list, id] = member === undefined ? [access.groups, group] : [access.members, member];
+    if (level) list[id] = level;
+    else delete list[id];
+    await this.setAccess(projectId, access, version);
+  }
+
+  // Secrets as the server sends them and changes of them, for whoever `owner` is
+
+  secretJson = (id) => this.owner.get(`api/secrets/${id}`);
+  listSecrets = async () => (await this.owner.get(`api/organizations/${this.id}/secrets`)).secrets;
+  versions = async (id) => (await this.owner.get(`api/secrets/${id}/versions`)).data;
+
+  /** Only sends what is given. `project` is an id, or `null` for none. `raw` adds fields like `link`. */
+  async editSecret(id, { name, value, note, project, raw = {} }) {
+    const sealed = (text) => (text === undefined ? undefined : this.seal(text));
+    const projectIds = project === undefined ? undefined : project ? [project] : [];
+    return this.owner.put(`api/secrets/${id}`, { key: sealed(name), value: sealed(value), note: sealed(note), projectIds, ...raw });
+  }
+
+  /** Moves it to the trash. `null`, or the error for this id, since the server answers 200 for that too. */
+  async deleteSecret(id) {
+    const { data } = await this.owner.post("api/secrets/delete", [id]);
+    return data.find((result) => result.id === id).error;
+  }
+
+  restoreSecrets = (...ids) => this.owner.post(`api/secrets/${this.id}/trash/restore`, ids);
+  restoreVersion = (id, versionId) => this.owner.put(`api/secrets/${id}/versions/restore`, { versionId });
+
+  /** The Secrets Manager events of the last day, newest first. */
+  async events() {
+    const day = 86_400_000;
+    const range = new URLSearchParams({ start: new Date(Date.now() - day).toISOString(), end: new Date(Date.now() + day).toISOString() });
+    return (await this.owner.get(`api/organizations/${this.id}/sm-events?${range}`)).data;
+  }
+
   async createProject(name) {
     return (await this.owner.post(`api/organizations/${this.id}/projects`, { name: this.seal(name) })).id;
   }
@@ -343,6 +474,15 @@ class Org {
     }
     return result;
   }
+}
+
+// Machine accounts
+
+/** Logs in with an access token and returns the bearer token, to call the API as the machine. */
+export async function machineLogin(token) {
+  const [, id, secret] = token.split(":")[0].split(".");
+  const form = { grant_type: "client_credentials", scope: "api.secrets", client_id: id, client_secret: secret };
+  return (await request("POST", "identity/connect/token", { form })).access_token;
 }
 
 // vwsm
