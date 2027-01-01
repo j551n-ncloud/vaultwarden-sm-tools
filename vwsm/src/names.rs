@@ -147,7 +147,7 @@ pub(crate) fn choose(stored: &[&str], wanted: &str, any_case: bool) -> Chosen {
     let alike: Vec<usize> = (0..stored.len())
         .filter(|&i| exact.contains(&i) || (decoded.is_none() || exact.is_empty()) && fold(&look(stored[i])) == looks)
         .collect();
-    let spelled = || alike.iter().map(|&i| spelled(stored[i])).collect();
+    let spelled = || alike.iter().map(|&i| exactly(stored, stored[i], any_case)).collect();
     match (exact.as_slice(), alike.len()) {
         ([], _) => Chosen::Missing(spelled()),
         (&[one], 1) => Chosen::One(one),
@@ -168,13 +168,32 @@ fn spelled(name: &str) -> String {
 /// How the name at `at` is listed: what is printed can be given to [`choose`] and names exactly that one. It is written
 /// with codes if another name looks the same. Only two names which are stored exactly alike can't be told apart.
 pub(crate) fn listed(stored: &[&str], at: usize, any_case: bool) -> String {
-    let name = stored[at];
-    let says_it = |text: &String| choose(stored, text, any_case) == Chosen::One(at);
-    // The last one for names where the other two can be read as another stored name, which has backslashes
-    [visible(name), spelled(name)]
-        .into_iter()
-        .find(says_it)
-        .unwrap_or_else(|| name.chars().map(|c| c.escape_unicode().to_string()).collect())
+    let shown = visible(stored[at]);
+    if choose(stored, &shown, any_case) == Chosen::One(at) {
+        shown
+    } else {
+        exactly(stored, stored[at], any_case)
+    }
+}
+
+/// A form of `name` with codes which is not itself a stored name, so that it says nothing but this one. A stored name
+/// can be the text `\u{41}`, which is also how `A` is written with a code. Then more zeros go in front of the codes.
+fn exactly(stored: &[&str], name: &str, any_case: bool) -> String {
+    let fold = |text: &str| {
+        if any_case {
+            text.to_lowercase()
+        } else {
+            text.to_owned()
+        }
+    };
+    let free = |form: &String| stored.iter().all(|other| fold(other) != fold(form));
+    let padded = |width: usize| name.chars().map(|c| format!("\\u{{{:0width$x}}}", u32::from(c))).collect::<String>();
+    let short = spelled(name);
+    if free(&short) {
+        return short;
+    }
+    // One more width than there are stored names, and each of them can be only one of these
+    (2..=stored.len() + 2).map(padded).find(free).unwrap_or(short)
 }
 
 /// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere. Such a
@@ -429,6 +448,23 @@ mod tests {
             }
         }
         // Both of two which look the same have codes, one without a look-alike is printed as it is
+        // Stored names which are the codes of another one
+        let stored = ["A", "A\u{2800}", r"\u{41}", r"\u{041}", "a"];
+        for any_case in [false, true] {
+            for (at, name) in stored.iter().enumerate().filter(|(_, name)| !any_case || **name != "a" && **name != "A")
+            {
+                let printed = listed(&stored, at, any_case);
+                assert_eq!(choose(&stored, &printed, any_case), Chosen::One(at), "{name:?} as {printed}");
+            }
+        }
+        // And so is what an error message offers
+        let Chosen::Several(offered) = choose(&stored[..3], "A", false) else {
+            panic!("A and its look-alike");
+        };
+        assert_eq!(offered.len(), 2);
+        for (at, form) in offered.iter().enumerate() {
+            assert_eq!(choose(&stored[..3], form, false), Chosen::One(at), "{form}");
+        }
         let stored = ["Developers", "Developers\u{2800}", "Else"];
         assert!(listed(&stored, 0, false).contains(r"\u{"));
         assert!(listed(&stored, 1, false).contains(r"\u{"));

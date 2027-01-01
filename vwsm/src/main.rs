@@ -188,6 +188,9 @@ enum AdminCommand {
         who: Who,
     },
     /// List the members and groups with access to a project
+    ///
+    /// A name which looks like another one is printed with codes, like \u{200b}. Give --member or --group the name as
+    /// it is printed.
     ListAccess {
         org: Uuid,
         project: Uuid,

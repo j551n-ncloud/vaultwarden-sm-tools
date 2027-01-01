@@ -621,8 +621,7 @@ CAUTION: The end-to-end tests create accounts on the server. Do not use a produc
 
 5. Run `VWSM_TEST_SERVER=http://127.0.0.1:8000 cargo test --test e2e -- --ignored`.
 
-The tests with `person_access` in their name need a server with access for members and groups.
-For an older server, add `--skip person_access` at the end of the command.
+Use the server of this version. Every test switches its organization on, and older servers cannot do that.
 
 The tests store their device ID and their saved sessions in the `target` folder.
 

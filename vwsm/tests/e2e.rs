@@ -16,8 +16,8 @@
 //!
 //! The tests which aren't ignored need no server, only `python3`: `cargo test --test e2e`.
 //!
-//! The tests with `person_access` in their name need a server which has access for members and groups. With an older
-//! one, add `--skip person_access`.
+//! The server has to be the one with the switch per organization, since every test switches its organization on. Older
+//! ones can't run these tests.
 //!
 //! With `VWSM_TEST_FOREIGN_ORG`, the id of an organization which is already on the server, it also checks that the new
 //! accounts can't reach that one.
