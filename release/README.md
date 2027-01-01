@@ -112,6 +112,7 @@ The script removes all other files with the name `Dockerfile` from the folder. S
    ```
 
 3. Run `node --test release/there-and-back.mjs`.
+   If a step fails, read the message. It shows the unexpected lines and the path of the server log.
 4. If you use MySQL, MariaDB or PostgreSQL, get the database images:
 
    ```sh

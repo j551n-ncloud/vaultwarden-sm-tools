@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -28,6 +28,10 @@ const folder = mkdtempSync(join(tmpdir(), "there-and-back-"));
 let data = join(folder, "data");
 mkdirSync(data);
 const container = `there-and-back-${process.pid}`;
+// The log of each run of a container, kept if something fails
+const logs = mkdtempSync(join(tmpdir(), "there-and-back-logs-"));
+let runs = 0;
+let running;
 const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 
 async function start(image) {
@@ -38,6 +42,7 @@ async function start(image) {
   const env = Object.entries(settings).flatMap(([name, value]) => ["-e", `${name}=${value}`]);
   // As this user, who has to read the files afterwards
   const user = `${process.getuid()}:${process.getgid()}`;
+  running = image;
   docker("run", "-d", "--name", container, "--platform", platform, "--user", user, "-p", `127.0.0.1:${port}:80`, "-v", `${data}:/data`, ...env, image);
   for (let i = 0; ; i++) {
     if (await fetch(`${server}/alive`).then(({ ok }) => ok, () => false)) return;
@@ -46,20 +51,37 @@ async function start(image) {
   }
 }
 
+/** What the server logs when it refuses a read of a secret, as `get_secret` of the server words it. */
+const DENIED = /\[ERROR\] Resource not found\.\. Secret doesn't exist, or no access to it$/;
+
 /** `denied` is how many reads of a secret the server must have refused, which it logs as errors. */
 function stop({ denied = 0 } = {}) {
   docker("stop", container);
   const log = execFileSync("sh", ["-c", `docker logs ${container} 2>&1`], { encoding: "utf8" });
   docker("rm", container);
-  const lines = log.split("\n");
-  const others = lines.filter((line) => !/\[ERROR\] Resource not found\.+ No access to the secret/.test(line));
-  assert.doesNotMatch(others.join("\n"), /panicked|\[ERROR\]/, log);
-  assert.equal(lines.length - others.length, denied, log);
+  const file = join(logs, `${++runs}-${running.replaceAll(/[^\w.-]/g, "_")}.log`);
+  writeFileSync(file, log);
+  const lines = log.split("\n").map((line) => line.trimEnd());
+  const errors = lines.filter((line) => /panicked|\[ERROR\]/.test(line));
+  const expected = errors.filter((line) => DENIED.test(line));
+  const others = errors.filter((line) => !DENIED.test(line));
+  const where = `Log of run ${runs}, ${running}: ${file}`;
+  assert.ok(others.length === 0, `The server logged errors which are not expected:\n${others.join("\n")}\n${where}`);
+  const found = lines.filter((line) => DENIED.test(line) || /=> 404 /.test(line));
+  assert.ok(
+    expected.length === denied,
+    `The server logged ${expected.length} refused reads of a secret, expected ${denied}. Refusals and 404 answers:\n${found.join("\n") || "none"}\n${where}`,
+  );
 }
+
+// Set once the last step has passed
+let passed = false;
 
 after(() => {
   execFileSync("docker", ["rm", "-f", container], { stdio: "ignore" });
   rmSync(folder, { recursive: true, force: true });
+  if (passed) rmSync(logs, { recursive: true, force: true });
+  else console.error(`The server logs are in ${logs}`);
 });
 
 /**
@@ -242,12 +264,12 @@ test("To our version and back again", async (t) => {
     assert.equal(vwsm(secrets.token, ["secret", "get", secrets.secret]), "third");
     assert.equal(await homelab.link(await homelab.secretId("OLD")), null);
 
-    assert.deepEqual(await sees(dan, [own.dan.secret, own.ben.secret]), { projects: ["dan"], values: ["for dan", 404], secretsManager: true });
-    assert.deepEqual(await sees(erin, [own.erin.secret]), { projects: ["erin"], values: ["for erin"], secretsManager: true });
+    assert.deepEqual(await sees(dan, [own.dan.secret, own.ben.secret]), { projects: ["dan"], values: ["for dan", 404], secretsManager: true }, "what Dan sees");
+    assert.deepEqual(await sees(erin, [own.erin.secret]), { projects: ["erin"], values: ["for erin"], secretsManager: true }, "what Erin sees");
     await erin.org.editSecret(own.erin.secret, { value: "still writes" });
     assert.equal((await homelab.secret(own.erin.secret)).value, "still writes");
     for (const [member, name] of [[ben, "ben"], [cara, "cara"]]) {
-      assert.deepEqual(await sees(member, [own[name].secret]), { projects: [], values: [404], secretsManager: false });
+      assert.deepEqual(await sees(member, [own[name].secret]), { projects: [], values: [404], secretsManager: false }, `what ${name} sees`);
     }
     for (const name of ["ben", "cara", "fred"]) {
       const { members, groups } = await homelab.access(own[name].project);
@@ -298,5 +320,6 @@ test("To our version and back again", async (t) => {
     assert.equal((await database.read()).password, "first");
     assert.equal((await trash.read()).password, "old");
     stop();
+    passed = true;
   });
 });
