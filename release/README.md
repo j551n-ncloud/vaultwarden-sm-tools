@@ -47,6 +47,7 @@ All files are in the folder `release`.
 | `check.sh` | Runs all tests |
 | `build.sh` | Builds our image |
 | `image-repo.sh` | Makes a folder with the server, the built web vault and one `Dockerfile`, for a pipeline that builds the image |
+| `image-refs` | Names the commits that a tag `image-*` builds on [GitHub](#build-the-image-on-github) |
 | `there-and-back.mjs` | Tests the change from the official image to our image, and back |
 | `from-production.mjs` | Tests an update: data of the image in production, then our new image on it |
 | `databases.mjs` | Tests our image with MySQL, MariaDB and PostgreSQL |
@@ -143,6 +144,57 @@ For a quick run, set `PARTS=api`. The browser tests then run only the files that
 To test only some databases, set `DATABASES`, for example `DATABASES=postgres` or `DATABASES=mysql,mariadb`.
 
 These tests make their own data. They do not use the data of your server.
+
+## Build the image on GitHub
+
+The workflow [`image.yml`](../.github/workflows/image.yml) builds our image on GitHub.
+One person makes this image. It is not an image of the Vaultwarden project or of Bitwarden.
+
+WARNING: This is a hobby project. No independent expert has examined the code or the image.
+
+WARNING: A database that used this image needs documented steps before you use the official image again.
+Read [Go back to the official image](#go-back-to-the-official-image).
+
+The maintainer does not run this image. The installation of the maintainer uses an image that a private pipeline builds.
+
+The workflow does these steps:
+
+1. It finds the full commit ids of the server and the web vault. All later steps use these ids.
+2. It builds the web vault and makes the folder with `image-repo.sh`.
+3. It builds the image for `linux/amd64` and `linux/arm64`.
+4. It runs `there-and-back.mjs` with the `amd64` image and the official image of the same version.
+5. If the test passes, it pushes the image to `ghcr.io/j551n-ncloud/vaultwarden-sm`.
+6. It records the build provenance, which shows the workflow run that built the image.
+
+If the test fails, the workflow publishes nothing. The test does not run with the `arm64` image.
+
+The tag of the image has this form: `1.38.0-1a2b3c4d-5e6f7a8b`.
+It contains the official version and the commits of the server and the web vault.
+The workflow never makes a tag such as `latest`. It does not replace a tag that exists.
+
+Both commits must be on GitHub before you start the workflow.
+
+To start the workflow by hand:
+
+1. Open the repository `vaultwarden-sm-tools` on GitHub.
+2. Open **Actions** > **image** > **Run workflow**.
+3. Enter a branch, tag or commit of `vaultwarden-sm` and of `vaultwarden-web`.
+4. Start the run. The summary of the run shows the digest of the image.
+
+To start the workflow with a tag:
+
+1. Write the two full commit ids into `release/image-refs`. Use only commits that you reviewed.
+2. Commit this file.
+3. Create a tag with a name that starts with `image-`, for example `image-1`.
+4. Push the commit and the tag to GitHub.
+
+GitHub keeps a new package private. To let other persons download it, change its visibility in the package settings.
+
+To examine the origin of an image, run this command with its digest:
+
+```sh
+gh attestation verify oci://ghcr.io/j551n-ncloud/vaultwarden-sm@sha256:<digest> --repo j551n-ncloud/vaultwarden-sm-tools
+```
 
 ## Install our image
 
