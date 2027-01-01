@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Runs all tests of our parts, or only those of the named ones: server, vwsm, ansible, web, browser. See README.md.
+# The part databases only runs if it is named. It needs IMAGE and OFFICIAL.
 set -uo pipefail
 
 # This repository has vwsm and the browser tests. The others are next to it, and a relative setting starts here.
@@ -18,12 +19,16 @@ wants() { [[ $parts == *" $1 "* ]]; }
 
 for part in $parts; do
   case $part in
-    server | vwsm | ansible | web | browser) ;;
+    server | vwsm | ansible | web | browser | databases) ;;
     *) echo "There is no part $part" >&2 && exit 1 ;;
   esac
 done
 if wants browser; then
   # They come last, so better find out now
+  : "${PLAYWRIGHT_CORE:?is missing, see web-vault-tests/README.md}"
+fi
+if wants databases; then
+  : "${IMAGE:?is missing, see release/README.md}" "${OFFICIAL:?is missing, see release/README.md}"
   : "${PLAYWRIGHT_CORE:?is missing, see web-vault-tests/README.md}"
 fi
 logs=$(mktemp -d) || exit 1
@@ -142,14 +147,17 @@ part() {
 }
 build_vwsm() { cd "$tools/vwsm" && cargo build; }
 
+# Our image with MySQL, MariaDB and PostgreSQL. It has its own server and web vault.
+databases() {
+  SERVER_REPO=$repo VWSM=${VWSM:-$vwsm_target/debug/vwsm} check databases node --test "$tools/release/databases.mjs"
+}
+
 # What needs much memory runs one after the other
 (
   if wants server; then part server; fi
   if wants vwsm; then part vwsm; fi
-  if wants vwsm || wants browser; then
-    check build-server cargo build --features sqlite
-    check build-vwsm part build_vwsm
-  fi
+  if wants vwsm || wants browser; then check build-server cargo build --features sqlite; fi
+  if wants vwsm || wants browser || wants databases; then check build-vwsm part build_vwsm; fi
   if wants vwsm; then check vwsm-end-to-end part end_to_end; fi
 ) &
 if wants ansible; then part ansible; fi
@@ -159,5 +167,6 @@ if wants browser; then
   check build-web-vault build_web_vault
   browser
 fi
+if wants databases; then part databases; fi
 
 [[ ! -e $logs/failed ]] && echo "All checks passed"
