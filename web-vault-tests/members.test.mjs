@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { signUp } from "./helpers.mjs";
-import { button, choose, dialog, eventually, field, main, menu, names, nestSelect, nestedUnder, open, save, vaultTests } from "./page.mjs";
+import { button, choose, connected as online, dialog, eventually, field, main, menu, names, nestSelect, nestedUnder, open, save, vaultTests } from "./page.mjs";
 
 const alice = await signUp("Alice", { orgs: ["Dialog", "Access", "Read", "Write", "Lost", "Some", "Less", "Vault"] });
 const [nesting, giving, reading, writing, losing, some, less, elsewhere] = alice.orgs;
@@ -232,6 +232,8 @@ vaultTests(reader.account)("a member with read sees only their project and chang
   assert.equal(await button(main(page), "New secret").count(), 0);
   assert.equal(await main(page).getByRole("checkbox").count(), 0);
   await navigation(page).getByRole("link", { name: "Trash" }).waitFor();
+  // The projects are in the navigation once they are loaded, before that "other" could not be there either
+  await navigation(page).getByRole("link", { name: "mine", exact: true }).waitFor();
   for (const name of ["Machine accounts", "Event logs"]) {
     assert.equal(await navigation(page).getByRole("link", { name }).count(), 0, name);
   }
@@ -258,6 +260,8 @@ vaultTests(writer.account)("a member with write creates, edits, trashes and rest
   await field(opened, "Name").fill("OWN");
   await field(opened, "Value").fill("first");
   await field(opened, "Project").click();
+  // Only once the options are there
+  await page.getByRole("option", { name: "web", exact: true }).waitFor();
   assert.equal(await page.getByRole("option", { name: "No project" }).count(), 0);
   await page.getByRole("option", { name: "web", exact: true }).click();
   await save(opened);
@@ -305,6 +309,7 @@ const ledOut = (page) => page.waitForURL((url) => /^#\/(vault|setup-extension)/.
 vaultTests(loser.account)("a member who loses the last entry is led out and stays logged in", {}, async (page) => {
   await open(page, losing, "secrets");
   await eventually(() => names(page), ["KEY"]);
+  await online(page);
   await loser.take();
   await ledOut(page);
   assert.equal(await loser.account.secretsManager(losing), false);
@@ -317,6 +322,7 @@ vaultTests(viewer.account)("a dialog which shows a value closes when the access 
   await open(page, losing, "secrets");
   await eventually(() => names(page), ["KEY"]);
   const opened = await view(page, "KEY");
+  await online(page);
   await viewer.take();
   await ledOut(page);
   await opened.waitFor({ state: "detached" });
@@ -331,6 +337,7 @@ vaultTests(partly.account)("a dialog closes when the access to its project is lo
   await eventually(() => names(page), ["API", "WEB"]);
   const opened = await view(page, "WEB");
   await eventually(() => field(opened, "Value").inputValue(), "the value of web");
+  await online(page);
   await some.takeAccess(partly.projects.web, { member: partly.id });
   await opened.waitFor({ state: "detached" });
   await eventually(() => names(page), ["API"]);
@@ -345,6 +352,9 @@ vaultTests(demoted.account)("an edit dialog has nothing left to change when writ
   await eventually(() => names(page), ["WEB"]);
   await button(main(page), "WEB").click();
   await eventually(() => field(dialog(page, "Edit secret"), "Value").inputValue(), "the value of web");
+  // Something to save, which a submit afterwards could send
+  await field(dialog(page, "Edit secret"), "Value").fill("typed before the rights changed");
+  await online(page);
   await less.giveAccess(demoted.projects.web, { member: demoted.id });
 
   // Whatever its title is then, there is one dialog of the secret
@@ -354,9 +364,14 @@ vaultTests(demoted.account)("an edit dialog has nothing left to change when writ
   for (const label of ["Value", "Notes"]) assert.equal(await field(opened, label).isEditable(), false, label);
   for (const name of ["Choose from the vault", "Disconnect", "Delete", "Restore"]) assert.equal(await button(opened, name).count(), 0, name);
   assert.equal(await field(opened, "Value").inputValue(), "the value of web");
+  // There is no button to save with, so the form is submitted directly, and with the key which does that
+  await field(opened, "Name").press("Enter");
+  await opened.locator("form").evaluate((form) => form.requestSubmit());
+  await page.waitForTimeout(1_000);
   await close(opened);
   page.off("request", record);
   assert.deepEqual(sent, []);
+  assert.equal((await less.secret(await less.secretId("WEB"))).value, "the value of web");
 });
 
 vaultTests(outside.account)("a dialog of the password manager stays when the access to the Secrets Manager is lost", {}, async (page) => {
@@ -380,6 +395,7 @@ vaultTests(outside.account)("a dialog of the password manager stays when the acc
   const opened = page.getByRole("dialog");
   await opened.getByText("My own login").first().waitFor();
 
+  await online(page);
   const synced = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sync", { timeout: 20_000 });
   await elsewhere.takeAccess(outside.projects.web, { member: outside.id });
   await synced;

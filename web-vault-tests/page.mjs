@@ -27,6 +27,13 @@ export async function newPage(options = {}) {
   await context.addInitScript(() => {
     document.addEventListener("securitypolicyviolation", (event) => window.reportViolation(`${event.effectiveDirective} ${event.blockedURI}`));
   });
+  // The connections to the server which are up: the server has answered, so it sends this window what changes
+  page.hubs = new Set();
+  page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/notifications/hub")) return;
+    socket.on("framereceived", () => page.hubs.add(socket));
+    socket.on("close", () => page.hubs.delete(socket));
+  });
   page.on("pageerror", (error) => page.problems.push(`error: ${error.message}`));
   page.on("console", (message) => {
     // The failed requests are listed below, with their method
@@ -74,6 +81,15 @@ export function vaultTests(account) {
         throw error;
       }
     });
+}
+
+/** Waits until the window hears from the server about changes, and with that syncs after them. */
+export async function connected(page) {
+  const end = Date.now() + 20_000;
+  while (page.hubs.size === 0) {
+    assert.ok(Date.now() < end, "The page did not connect to the notifications of the server");
+    await sleep(50);
+  }
 }
 
 /** Waits until it is as expected. */
