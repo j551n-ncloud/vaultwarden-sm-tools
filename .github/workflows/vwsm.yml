@@ -1,0 +1,102 @@
+# Compiles vwsm for Linux, for Intel/AMD and for ARM processors.
+#
+# The programs are self-contained (built with musl, no shared libraries),
+# so one file runs on Debian, Alpine and any other Linux.
+#
+# - Pull request or push to main that changes vwsm: compile and test only.
+# - Tag vwsm-<version>, for example vwsm-0.1.0: also publish a release
+#   with the two programs and their SHA-256 checksums. <version> must be
+#   the version in vwsm/Cargo.toml.
+# - Manual run (workflow_dispatch): compile and keep the programs as
+#   artifacts of the run, no release.
+name: vwsm
+
+on:
+  push:
+    branches: [main]
+    tags: ["vwsm-*"]
+    paths: ["vwsm/**", ".github/workflows/vwsm.yml"]
+  pull_request:
+    paths: ["vwsm/**", ".github/workflows/vwsm.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+env:
+  # The Rust version of rust-toolchain.toml in vaultwarden-sm
+  RUST_IMAGE: rust:1.100.1-alpine
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # In a container started by hand, not as the container of the job:
+      # the actions above do not run in an Alpine container on ARM.
+      # cmake, perl and the C compilers are for the crypto library.
+      - name: Compile and run the unit tests
+        run: |
+          docker run --rm -v "$PWD/vwsm:/src" -w /src \
+            -e CARGO_NET_GIT_FETCH_WITH_CLI=true "$RUST_IMAGE" sh -euc '
+              apk add --no-cache musl-dev cmake make perl gcc g++ git >/dev/null
+              cargo test --release --locked --lib --bins
+              cargo build --release --locked
+            '
+
+      - name: Check the program
+        run: |
+          sudo install -m 0755 vwsm/target/release/vwsm "vwsm-linux-${{ matrix.arch }}"
+          file "vwsm-linux-${{ matrix.arch }}"
+          # Self-contained: it must not ask for a shared library
+          file "vwsm-linux-${{ matrix.arch }}" | grep -q "static"
+          "./vwsm-linux-${{ matrix.arch }}" --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vwsm-linux-${{ matrix.arch }}
+          path: vwsm-linux-${{ matrix.arch }}
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/vwsm-')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag must name the version of Cargo.toml
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' vwsm/Cargo.toml | head -1)"
+          if [ "$GITHUB_REF_NAME" != "vwsm-$version" ]; then
+            echo "The tag is $GITHUB_REF_NAME, vwsm/Cargo.toml says $version." >&2
+            exit 1
+          fi
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          chmod 0755 vwsm-linux-*
+          sha256sum vwsm-linux-* > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" vwsm-linux-amd64 vwsm-linux-arm64 SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --verify-tag \
+            --notes "vwsm for Linux, self-contained. Check a download with SHA256SUMS: sha256sum -c SHA256SUMS --ignore-missing"
