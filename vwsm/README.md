@@ -634,23 +634,17 @@ Some variables, for example `BASH_ENV`, can make a command run other code.
 The tool refuses the known names, but the list is not complete.
 This can mean that a person with write access can run commands in the job that uses `--all`.
 
-The tool also refuses these names with `--env`. Upper and lower case do not matter.
+The tool also refuses these names with `--env`. Examples are `PATH`, `GIT_*`, `SSH_*`, `PYTHON*`, `NPM_CONFIG_*` and `*_PROXY`.
 Give the secret a different name if the tool refuses it.
+The full list is in [`src/names.rs`](src/names.rs).
 
-| Kind | Examples |
-|---|---|
-| Shells and the C library | `PATH`, `HOME`, `BASH_ENV`, `FPATH`, `LD_*`, `DYLD_*`, `GCONV_PATH` |
-| Interpreters and packages | `PYTHON*`, `PERL*`, `RUBY*`, `NODE_*`, `NPM_CONFIG_*`, `YARN_*`, `PIP_*`, `UV_*`, `LUA_*` |
-| Java, .NET, PHP, R and others | `JAVA_HOME`, `CLASSPATH`, `DOTNET_*`, `PHPRC`, `R_PROFILE`, `ERL_*`, `JULIA_*` |
-| Compilers and build tools | `CC`, `LDFLAGS`, `MAKEFLAGS`, `GOPROXY`, `CARGO_*`, `CMAKE_*` |
-| Editors and other programs | `EDITOR`, `PAGER`, `VIMINIT`, `GIT_*`, `SSH_*`, `PSQLRC` |
-| Containers, clusters and clouds | `DOCKER_*`, `COMPOSE_*`, `KUBECONFIG`, `HELM_*`, `ANSIBLE_*`, `AWS_CONFIG_FILE` |
-| Certificates, proxies and configuration | `OPENSSL_*`, `SSL_CERT_*`, `CURL_CA_BUNDLE`, `XDG_*`, `KRB5_*`, `*_PROXY` |
+The list is small on purpose. It stops the well-known names that make a program run code.
+GitHub Actions does this for `NODE_OPTIONS`.
+The guide of Doppler warns about `LD_PRELOAD`, `PROMPT_COMMAND` and `DYLD_INSERT_LIBRARIES`.
 
-Some refused names are common names of credentials, for example `DOCKER_PASSWORD` and `NODE_AUTH_TOKEN`.
-Store such a value under a different name, and set the other name in the script of the job.
-
-The list is in [`src/names.rs`](src/names.rs).
+WARNING: The list is not complete and cannot be complete.
+You must trust each person who can write a secret that a job runs with.
+Give write access to a project only to people who are permitted to change that job.
 
 A secret that the tool cannot decrypt causes a warning.
 The command starts if the tool finds all the names from `--env`. It does not start with `--all`.
