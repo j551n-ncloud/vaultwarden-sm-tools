@@ -74,6 +74,16 @@ To run only one file, add its path: `node web-vault-tests/run.mjs web-vault-test
 | `PORT` | The port of the server. The default is 8395 |
 | `WORK` | An empty folder for the data, the log and the screenshots. The default is a new temporary folder |
 | `IMAGE` | The name of a Docker image. The tests then use this image, not `VAULTWARDEN` and `WEB_VAULT_FOLDER` |
+| `DATABASE_URL` | Only with `IMAGE`. The database that the server of the image uses. The default is SQLite |
+| `DOCKER_NETWORK` | Only with `IMAGE`. The Docker network of the container, to reach this database |
+
+With `IMAGE`, a run of all tests leaves out `damaged.test.mjs`, `events.test.mjs` and `helpers.test.mjs`.
+These files open the SQLite database.
+
+To run the tests with MySQL, MariaDB and PostgreSQL, use [`databases.mjs`](../release/README.md#test-our-image).
+
+The files `at-once-*.test.mjs` send requests at the same time, many times each.
+Each loop fails if one of the possible orders of the requests never happened.
 
 The file `without-groups.mjs` tests a server with groups off. A run of all tests does not include it.
 It writes a group into the database of the server, because the server cannot make one with groups off.
