@@ -70,7 +70,8 @@ vwsm() {
 end_to_end() {
   local folder=$logs/server port=8391 result=0 pid
   # A server which is left over would answer in place of the new one, and the tests would pass against it
-  if curl --silent --max-time 5 --output /dev/null "http://127.0.0.1:$port/alive"; then
+  # A connection is enough, since what listens there may never answer
+  if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
     echo "Port $port is in use, stop what listens there"
     return 1
   fi
@@ -83,7 +84,7 @@ end_to_end() {
     UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000 UNAUTHENTICATED_RATELIMIT_SECONDS=1 \
     "$server_target/debug/vaultwarden" >"$logs/server.log" 2>&1 &
   pid=$!
-  if curl --silent --fail --retry 50 --retry-delay 1 --retry-connrefused --output /dev/null "http://127.0.0.1:$port/alive"; then
+  if curl --silent --fail --max-time 5 --retry 50 --retry-delay 1 --retry-connrefused --output /dev/null "http://127.0.0.1:$port/alive"; then
     (cd "$tools/vwsm" && VWSM_TEST_SERVER=http://127.0.0.1:$port cargo test --test e2e -- --include-ignored) || result=1
   else
     echo "The server did not start, see $logs/server.log"
@@ -129,11 +130,14 @@ browser() {
   local files=("$tools"/web-vault-tests/*.test.mjs) half part
   half=$(((${#files[@]} + 1) / 2))
   export VAULTWARDEN=$server_target/debug/vaultwarden VWSM=$vwsm_target/debug/vwsm WEB_VAULT_FOLDER=$web/apps/web/build
+  local pids=() pid
   for part in 1 2; do
     PORT=839$((part + 2)) WORK=$logs/browser-$part check "browser-tests-$part" node "$tools/web-vault-tests/run.mjs" \
       --test-concurrency=3 "${files[@]:(part - 1) * half:half}" &
+    pids+=($!)
   done
-  wait
+  # One which ends too early leaves no mark of its own
+  for pid in "${pids[@]}"; do wait "$pid" || touch "$logs/failed"; done
   # The file which the ones above leave out
   ORG_GROUPS_ENABLED=false PORT=8393 WORK=$logs/browser-no-groups check browser-tests-without-groups \
     node "$tools/web-vault-tests/run.mjs" "$tools/web-vault-tests/without-groups.mjs"
@@ -160,9 +164,10 @@ databases() {
   if wants vwsm || wants browser || wants databases; then check build-vwsm part build_vwsm; fi
   if wants vwsm; then check vwsm-end-to-end part end_to_end; fi
 ) &
+in_turn=$!
 if wants ansible; then part ansible; fi
 if wants web; then part web_vault; fi
-wait
+wait "$in_turn" || touch "$logs/failed"
 if wants browser; then
   check build-web-vault build_web_vault
   browser
