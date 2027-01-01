@@ -27,6 +27,8 @@ execFileSync("openssl", [
 const settings = {
   DATA_FOLDER: data, DOMAIN: server, ROCKET_PORT: port, ROCKET_TLS: `{certs="${cert}",key="${key}"}`, WEB_VAULT_ENABLED: "true",
   SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: process.env.ORG_GROUPS_ENABLED ?? "true", PUSH_ENABLED: "false",
+  // For a member who may read the event logs and is no Admin
+  EXPERIMENTAL_CUSTOM_ROLES: "true",
   DISABLE_ICON_DOWNLOAD: "true", ICON_SERVICE: "internal", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
   UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
 };

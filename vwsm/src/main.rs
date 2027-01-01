@@ -19,7 +19,7 @@ use vwsm::{
         list_versions, restore_version,
     },
     collection::{self, Field},
-    names::{printable, select, visible},
+    names::{printable, select},
     state,
     token::AccessToken,
     value,
@@ -608,7 +608,7 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
                 } else {
                     "read"
                 };
-                out(&format!("{}  {}  {level}", entry.kind, visible(&entry.name)));
+                out(&format!("{}  {}  {level}", entry.kind, entry.printed));
             }
         }
         AdminCommand::CreateSecret {

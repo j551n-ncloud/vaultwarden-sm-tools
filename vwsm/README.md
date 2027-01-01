@@ -136,6 +136,9 @@ The command also succeeds if there is no such entry.
 
 CAUTION: A person who had access knows the values. Change the values that the person could read.
 
+CAUTION: A member with a Custom role that allows "Manage groups" or "Manage users" can join a group that has entries.
+Give entries to members, not to groups, if this is not acceptable.
+
 The commands fail with exit code 1 in these cases:
 
 | Condition |
@@ -164,6 +167,8 @@ Two names can be different and still look the same on your screen. Examples are:
 
 `list-access` shows characters that you cannot see as a code, for example `\u{200b}`. It shows `\` as `\\`.
 If a name stores letters and marks separately, `list-access` shows each character beyond ASCII as a code.
+If another member or group of the organization has a name that looks the same, `list-access` also writes codes.
+Each name that `list-access` prints is accepted as an argument and names exactly one.
 
 The tool never chooses a name that only looks like your argument.
 If two or more names look the same, the command stops and shows each name with codes.

@@ -3,8 +3,12 @@
 
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { setTimeout as sleep } from "node:timers/promises";
 import test from "node:test";
-import { machineLogin, onVwsmRequest, request, signUp, vwsmAdmin, vwsmAdminResult } from "./helpers.mjs";
+import { SERVER, machineLogin, onVwsmRequest, request, signUp, vwsm, vwsmAdmin, vwsmAdminResult } from "./helpers.mjs";
 
 const alice = await signUp("Alice", { orgs: [] });
 
@@ -18,6 +22,26 @@ async function setUp(...names) {
     secrets[name] = await org.createSecret(projects[name], name.toUpperCase(), `value of ${name}`);
   }
   return { org, projects, secrets };
+}
+
+/**
+ * How many entries the database has for the member, the group and the project which are named, in this order. `null` if
+ * the database is not a file here: with another database, or with an image, whose file can't be opened from outside.
+ */
+function rowsOf({ member, group, project }) {
+  const file = join(process.env.SM_DATA ?? "", "db.sqlite3");
+  if (process.env.IMAGE || !existsSync(file)) return null;
+  const database = new DatabaseSync(file, { timeout: 5_000 });
+  const count = (table, column, id) => database.prepare(`SELECT count(*) AS n FROM ${table} WHERE ${column} = ?`).get(id).n;
+  try {
+    return [
+      member && count("sm_user_access_policies", "member_uuid", member),
+      group && count("sm_group_access_policies", "group_uuid", group),
+      project && count("sm_user_access_policies", "project_uuid", project) + count("sm_group_access_policies", "project_uuid", project),
+    ].filter((counted) => counted !== undefined);
+  } finally {
+    database.close();
+  }
 }
 
 const refused = (promise, status = 404) => assert.rejects(promise, { status });
@@ -339,13 +363,18 @@ test("the level is the highest one, and entries go with their member, group or p
 
   await org.giveAccess(projects.web, { member: cara.id });
   await org.giveAccess(projects.api, { member: cara.id });
+  // Answers join the live members, groups and projects, so a row which was left behind shows only in the database
+  const rows = rowsOf({ member: cara.id, group: readers, project: projects.web });
+  if (rows) assert.deepEqual(rows.map((count) => count > 0), [true, true, true]);
   await org.removeMember(cara.id);
   await org.deleteGroup(readers);
+  if (rows) assert.deepEqual(rowsOf({ member: cara.id, group: readers }), [0, 0]);
   assert.deepEqual((await org.access(projects.web)).members, { [ben.id]: "write" });
   assert.deepEqual((await org.access(projects.web)).groups, {});
   assert.deepEqual((await org.access(projects.api)).members, {});
   const { data } = await alice.post("api/projects/delete", [projects.web]);
   assert.deepEqual(data.map(({ error }) => error), [null]);
+  if (rows) assert.deepEqual(rowsOf({ project: projects.web }), [0]);
   await assertNothing(ben, { api: projects.api }, secrets);
 });
 
@@ -665,7 +694,7 @@ test("vwsm does not take away a group which is renamed before it writes, and no 
 
 // Names which look the same
 
-test("vwsm refuses a name which another group only looks like, and takes it as list-access prints it", async () => {
+test("vwsm refuses a name which another group only looks like, and takes each one as list-access prints it", async () => {
   const { org, project, group } = await withNames();
   const composed = await org.createGroup("Zo\u00eb");
   const decomposed = await org.createGroup("Zoe\u0308");
@@ -687,5 +716,102 @@ test("vwsm refuses a name which another group only looks like, and takes it as l
   const listed = await vwsmAdmin(alice, ["list-access", org.id, project]);
   const printed = listed.trim().split("\n").map((line) => line.split("  ")[1]);
   assert.equal(new Set(printed).size, 4, listed);
-  assert.ok(printed.includes("Developers\\u{2800}") && printed.includes("Zoe\\u{308}"), listed);
+  // Each printed name goes back as an argument, and names exactly one group: the one which then loses its entry
+  const ids = [composed, decomposed, blank, group];
+  for (const name of printed) {
+    const before = Object.keys(await groups());
+    await vwsmAdmin(alice, ["remove-access", org.id, project, "--group", name]);
+    const left = Object.keys(await groups());
+    assert.equal(left.length, before.length - 1, name);
+    assert.ok(before.every((id) => ids.includes(id)));
+  }
+  assert.deepEqual(await groups(), {});
+});
+
+test("vwsm lists a name with codes when another group looks like it, also without an entry", async () => {
+  const { org, project } = await withNames();
+  const developers = await org.createGroup("Finance");
+  await org.createGroup("Finance\u2800");
+  await org.giveAccess(project, { group: developers });
+  const [, printed] = (await vwsmAdmin(alice, ["list-access", org.id, project])).trim().split("  ");
+  assert.match(printed, /\\u\{/);
+  await vwsmAdmin(alice, ["remove-access", org.id, project, "--group", printed]);
+  assert.deepEqual((await org.access(project)).groups, {});
+});
+
+// The ordinary event log of the organization, which a Custom member may be allowed to read
+
+/** The types of Secrets Manager events, and what they say about who and what. */
+const SECRETS_MANAGER = (type) => type >= 2100 && type < 2400;
+const SM_IDS = ["secretId", "projectId", "serviceAccountId"];
+
+test("the ordinary event routes give nothing of the Secrets Manager to somebody who is not Owner or Admin", async () => {
+  const { org, projects, secrets } = await setUp("web");
+  const entry = await alice.createEntry("Router", { org, password: "before" });
+  await org.connect(secrets.web, entry);
+  const machine = await org.createMachine("Rotator", { [projects.web]: "write" }, true);
+  const token = await org.createToken(machine, "ci");
+  await vwsm(token, ["secret", "edit", secrets.web, "--value"], "after");
+  const auditor = await org.addMember("Audrey");
+  await alice.put(`api/organizations/${org.id}/users/${auditor.id}`, { type: 4, collections: [], groups: [], permissions: { accessEventLogs: true } });
+
+  const day = 86_400_000;
+  const range = new URLSearchParams({ start: new Date(Date.now() - day).toISOString(), end: new Date(Date.now() + day).toISOString() });
+  for (const path of [`api/organizations/${org.id}/events`, `api/ciphers/${entry.id}/events`]) {
+    const read = async (account) => (await account.get(`${path}?${range}`)).data;
+    const [all, seen] = [await read(alice), await read(auditor.account)];
+    // The machine account changed the entry, which is an event of the password manager
+    assert.ok(all.some(({ serviceAccountId }) => serviceAccountId === machine), path);
+    assert.ok(seen.length > 0, path);
+    assert.deepEqual(seen.filter(({ type }) => SECRETS_MANAGER(type)), [], path);
+    for (const id of SM_IDS) assert.deepEqual(seen.filter((event) => event[id]), [], `${path} ${id}`);
+  }
+});
+
+// Apps sync again when the revision date of their account changes, and the server tells the open ones
+
+/** Counts the SyncVault messages which the server sends to this account. */
+async function notifications(account) {
+  const socket = new WebSocket(`${SERVER.replace(/^http/, "ws")}/notifications/hub?access_token=${account.bearer}`);
+  socket.binaryType = "arraybuffer";
+  // The type of a message, as MessagePack writes `"Type": 5`
+  const syncVault = Buffer.from([0xa4, ...Buffer.from("Type"), 5]);
+  let count = 0;
+  socket.addEventListener("message", ({ data }) => {
+    if (Buffer.from(data).includes(syncVault)) count += 1;
+  });
+  await new Promise((resolve, reject) => {
+    socket.addEventListener("open", resolve);
+    socket.addEventListener("error", () => reject(new Error("No connection to the notifications")));
+  });
+  socket.send('{"protocol":"messagepack","version":1}\x1e');
+  await sleep(500);
+  return {
+    /** Runs `change`, and returns once the account has a newer revision date and got a SyncVault after it. */
+    async expect(change) {
+      const [revision, before] = [await account.revisionDate(), count];
+      await sleep(10);
+      await change();
+      for (let i = 0; count === before || (await account.revisionDate()) === revision; i++) {
+        assert.ok(i < 50, `${account.name}: ${count - before} SyncVault, revision ${revision}`);
+        await sleep(100);
+      }
+    },
+    close: () => socket.close(),
+  };
+}
+
+test("members sync again when an entry of their group changes, and when a project with entries is deleted", async (context) => {
+  const { org, projects } = await setUp("web", "api");
+  const direct = await org.addMember("Dina");
+  const grouped = await org.addMember("Gus");
+  const group = await org.createGroup("Developers", [grouped.id]);
+  await org.giveAccess(projects.api, { member: direct.id });
+  const [dina, gus] = [await notifications(direct.account), await notifications(grouped.account)];
+  context.after(() => [dina, gus].forEach((each) => each.close()));
+
+  for (const level of ["read", "write"]) await gus.expect(() => org.giveAccess(projects.web, { group }, level));
+  await gus.expect(() => org.takeAccess(projects.web, { group }));
+  await org.giveAccess(projects.api, { group });
+  await gus.expect(() => dina.expect(() => alice.post("api/projects/delete", [projects.api])));
 });

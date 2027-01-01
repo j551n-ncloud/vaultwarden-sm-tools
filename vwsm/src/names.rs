@@ -165,6 +165,18 @@ fn spelled(name: &str) -> String {
     }
 }
 
+/// How the name at `at` is listed: what is printed can be given to [`choose`] and names exactly that one. It is written
+/// with codes if another name looks the same. Only two names which are stored exactly alike can't be told apart.
+pub(crate) fn listed(stored: &[&str], at: usize, any_case: bool) -> String {
+    let name = stored[at];
+    let says_it = |text: &String| choose(stored, text, any_case) == Chosen::One(at);
+    // The last one for names where the other two can be read as another stored name, which has backslashes
+    [visible(name), spelled(name)]
+        .into_iter()
+        .find(says_it)
+        .unwrap_or_else(|| name.chars().map(|c| c.escape_unicode().to_string()).collect())
+}
+
 /// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere. Such a
 /// list is never complete, which is why `--env` is the safer way.
 const DENIED: [&str; 43] = [
@@ -400,6 +412,27 @@ mod tests {
                 assert_eq!(choose(&stored, &spelled(other), false), Chosen::One(1), "{other:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_listed_name_says_exactly_one() {
+        let look_alikes: [&[&str]; 4] = [
+            &["Developers", "Developers\u{2800}", "Else"],
+            &["finance", "\u{fb01}nance"],
+            &[r"A\B", r"A\B ", r"A\\B"],
+            &["", " "],
+        ];
+        for stored in look_alikes {
+            for (at, name) in stored.iter().enumerate().filter(|(_, name)| !name.is_empty()) {
+                let listed = listed(stored, at, false);
+                assert_eq!(choose(stored, &listed, false), Chosen::One(at), "{name:?} as {listed}");
+            }
+        }
+        // Both of two which look the same have codes, one without a look-alike is printed as it is
+        let stored = ["Developers", "Developers\u{2800}", "Else"];
+        assert!(listed(&stored, 0, false).contains(r"\u{"));
+        assert!(listed(&stored, 1, false).contains(r"\u{"));
+        assert_eq!(listed(&stored, 2, false), "Else");
     }
 
     #[test]

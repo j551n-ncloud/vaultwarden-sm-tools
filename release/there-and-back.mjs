@@ -137,6 +137,15 @@ function withoutMigration({ __diesel_schema_migrations: migrations, ...others })
   return { ...others, migrations: official };
 }
 
+/** The tables of the official version which a foreign key of ours names: only those of the released migration. */
+function officialForeignKeys() {
+  const tables = query("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'sm\\_%' ESCAPE '\\'");
+  assert.ok(tables.length > 0, "no tables of ours");
+  return tables
+    .flatMap(({ name }) => query(`PRAGMA foreign_key_list(${name})`).filter((key) => !key.table.startsWith("sm_")).map((key) => `${name}.${key.from} ${key.table}`))
+    .sort();
+}
+
 /** One query on a copy of the database, see `copyOf`. */
 function query(sql, ...values) {
   copyOf(data);
@@ -216,6 +225,12 @@ test("To our version and back again", async (t) => {
     await start(ours);
     stop();
     assert.deepEqual(withoutMigration(rows()), withoutMigration(before));
+    assert.deepEqual(officialForeignKeys(), [
+      "sm_projects.org_uuid organizations",
+      "sm_secret_links.cipher_uuid ciphers",
+      "sm_secrets.org_uuid organizations",
+      "sm_service_accounts.org_uuid organizations",
+    ]);
   });
 
   await step("Ours can be used", async () => {
@@ -228,6 +243,9 @@ test("To our version and back again", async (t) => {
     }
     kept = await useSecrets(resting, restingEntry);
     secrets = await useSecrets(homelab, database);
+    // Connected to an entry of the own vault of the Owner
+    own.personal = await homelab.createSecret(null, "MAIL", "x");
+    await homelab.connect(own.personal, mail);
     await homelab.connect(await homelab.createSecret(null, "OLD", "x"), trash);
     await useSecrets(deleted, await account.createEntry("Another", { org: deleted, password: "another" }));
     for (const name of ["ben", "cara", "dan", "erin", "fred"]) {
@@ -325,12 +343,16 @@ test("To our version and back again", async (t) => {
     assert.ok((await account.get(`api/organizations/${homelab.id}/events?${range}`)).data.length > 0);
     stop();
     rows();
+    // The official version deleted all of this while rows of ours referred to it, and it knows nothing of those
+    assert.deepEqual(entries([ben.id, fred.id], [leaves]), [2, 1]);
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_organizations WHERE org_uuid = ?", deleted.id), [{ n: 1 }]);
   });
 
   await step("Ours continues where it was, with what was changed meanwhile", async () => {
     await start(ours);
     await account.login();
     assert.equal(await homelab.linkState(secrets.secret), "vaultChanged");
+    assert.equal(await homelab.linkState(own.personal), "synced");
     assert.equal(vwsm(secrets.token, ["secret", "get", secrets.secret]), "third");
     assert.equal(await homelab.link(await homelab.secretId("OLD")), null);
 
@@ -351,20 +373,27 @@ test("To our version and back again", async (t) => {
     assert.deepEqual(entries([ben.id, fred.id], [leaves]), [0, 0]);
     assert.deepEqual(entries([dan.id], [stays]), [1, 1]);
     // Nothing of the deleted organization
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_organizations WHERE org_uuid = ?", deleted.id), [{ n: 0 }]);
     assert.deepEqual(query("SELECT count(*) AS n FROM sm_user_access_policies"), [{ n: 1 }]);
     assert.deepEqual(query("SELECT count(*) AS n FROM sm_group_access_policies"), [{ n: 1 }]);
   });
 
-  await step("The tables of our version can be removed", async () => {
+  await step("The command of the README removes the tables of our version", async () => {
     const official = Object.entries(withoutMigration(rows()));
-    const store = new DatabaseSync(join(data, "db.sqlite3"));
-    for (const [version, name] of MIGRATIONS) {
-      store.exec(readFileSync(join(serverRepo, "migrations/sqlite", name, "down.sql"), "utf8"));
-      assert.equal(store.prepare("DELETE FROM __diesel_schema_migrations WHERE version = ?").run(version).changes, 1);
+    // As the README says: the two files under these names next to the data folder, and then the command itself
+    const work = mkdtempSync(join(folder, "remove-"));
+    cpSync(data, join(work, "data"), { recursive: true });
+    for (const [[, name], file] of [[MIGRATIONS[0], "down-access.sql"], [MIGRATIONS[1], "down.sql"]]) {
+      cpSync(join(serverRepo, "migrations/sqlite", name, "down.sql"), join(work, file));
     }
-    const names = store.prepare("SELECT name FROM sqlite_master WHERE name LIKE 'sm\\_%' ESCAPE '\\'").all();
-    store.close();
-    assert.deepEqual(names, []);
+    const readme = readFileSync(join(import.meta.dirname, "README.md"), "utf8");
+    const [, command] = readme.match(/```sh\n(\s*test -s down-access\.sql[^`]*?)```/);
+    execFileSync("sh", ["-c", command], { cwd: work, stdio: ["ignore", "pipe", "pipe"] });
+    data = join(work, "data");
+    assert.deepEqual(query("SELECT name FROM sqlite_master WHERE name LIKE 'sm\\_%' ESCAPE '\\'"), []);
+    assert.deepEqual(query("SELECT name FROM pragma_table_info('event') WHERE name IN ('secret_uuid', 'project_uuid', 'service_account_uuid')"), []);
+    const versions = query("SELECT version FROM __diesel_schema_migrations").map(({ version }) => version);
+    assert.ok(MIGRATIONS.every(([version]) => !versions.includes(version)), versions.join());
     assert.deepEqual(Object.entries(withoutMigration(rows())), official);
   });
 

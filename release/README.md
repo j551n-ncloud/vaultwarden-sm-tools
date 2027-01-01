@@ -155,6 +155,9 @@ CAUTION: The first start of our image changes the database. Make a backup before
 11. Create a secret and open it. Make sure that the event log shows this.
 12. Keep the copy of the data folder until you are sure that you do not go back.
 
+The released image of this fork does not know the switch of an organization, or access for members and groups.
+It also does not store who made a connection to a personal entry, and our new image repairs this when it starts.
+
 The Secrets Manager is off until an Owner switches it on for an organization.
 An update switches it on for each organization that already has a project, a secret or a machine account.
 
@@ -246,15 +249,21 @@ CAUTION: These steps delete all secrets permanently.
 
 4. Run this command on the server. It runs `down-access.sql` first.
    The database does not change in these cases: a file is missing or empty, a statement fails, or a table of the Secrets Manager stays.
-   The last case shows that a file is not the correct one. The message is then `CHECK constraint failed`.
+   The database also does not change if a column of the Secrets Manager stays in the table `event`.
+   The last two cases show that a file is not the correct one. The message is then `CHECK constraint failed`.
 
    ```sh
    test -s down-access.sql && test -s down.sql && sql="$(cat down-access.sql down.sql)" &&
      printf 'BEGIN;\n%s\n%s\n%s\n' "$sql" \
-       "CREATE TEMP TABLE left_over(n CHECK (n = 0)); INSERT INTO left_over SELECT count(*) FROM sqlite_master WHERE name LIKE 'sm!_%' ESCAPE '!';" \
+       "CREATE TEMP TABLE left_over(n CHECK (n = 0)); INSERT INTO left_over SELECT count(*) FROM sqlite_master WHERE name LIKE 'sm!_%' ESCAPE '!'; INSERT INTO left_over SELECT count(*) FROM pragma_table_info('event') WHERE name IN ('secret_uuid', 'project_uuid', 'service_account_uuid');" \
        "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000'); COMMIT;" |
      sqlite3 -bail data/db.sqlite3
    ```
+
+   The command needs `sqlite3` 3.35.0 or newer. With an older version, a statement fails and the database does not change.
+   If your database never ran an image with the migration `2027-01-01-120000`, the command fails at `down-access.sql`.
+   The database then does not change. In this case, use `down.sql` only:
+   remove `test -s down-access.sql &&` and `down-access.sql` from the command.
 
 5. Start Vaultwarden: `docker compose up -d`.
 

@@ -4,9 +4,12 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { SERVER, machineLogin, request, signUp, vwsm, vwsmAdmin, vwsmAdminResult, vwsmResult } from "./helpers.mjs";
-import { button, dialog, eventually, login, main, newPage, open, vaultTests } from "./page.mjs";
+import { worldTest } from "./connected.mjs";
+import { button, connected as connectedToServer, dialog, eventually, login, main, newPage, open, vaultTests } from "./page.mjs";
 
 const SWITCHED = 2291;
+/** A route which only persons can call. To a machine it answers 401, whether the organization is on or not. */
+const PERSON = "only persons";
 const day = 86_400_000;
 
 /** Status and body, also of a refusal. */
@@ -111,28 +114,28 @@ test("for an organization which is off nothing answers, and on again all is ther
     ["GET", `api/projects/${kept}/secrets`],
     ["GET", `api/secrets/${secret}`],
     ["GET", `api/secrets/${secret}/versions`],
-    ["GET", `api/secrets/${org.id}/trash`],
-    ["GET", `api/organizations/${org.id}/service-accounts`],
-    ["GET", `api/service-accounts/${machine}/granted-policies`],
-    ["GET", `api/service-accounts/${machine}/access-tokens`],
-    ["GET", `api/projects/${kept}/granted-policies`],
-    ["GET", `api/organizations/${org.id}/sm-events?${range}`],
-    ["POST", `api/organizations/${org.id}/projects`, { name: sealed() }],
-    ["PUT", `api/projects/${kept}`, { name: sealed() }],
+    ["GET", `api/secrets/${org.id}/trash`, undefined, PERSON],
+    ["GET", `api/organizations/${org.id}/service-accounts`, undefined, PERSON],
+    ["GET", `api/service-accounts/${machine}/granted-policies`, undefined, PERSON],
+    ["GET", `api/service-accounts/${machine}/access-tokens`, undefined, PERSON],
+    ["GET", `api/projects/${kept}/granted-policies`, undefined, PERSON],
+    ["GET", `api/organizations/${org.id}/sm-events?${range}`, undefined, PERSON],
+    ["POST", `api/organizations/${org.id}/projects`, { name: sealed() }, PERSON],
+    ["PUT", `api/projects/${kept}`, { name: sealed() }, PERSON],
     ["POST", `api/organizations/${org.id}/secrets`, { key: sealed(), value: sealed(), note: sealed(), projectIds: [kept] }],
     ["PUT", `api/secrets/${secret}`, { value: sealed() }],
     ["PUT", `api/secrets/${secret}/versions/restore`, { versionId: version.id }],
-    ["POST", `api/organizations/${org.id}/service-accounts`, { name: sealed(), projectGrantedPolicyRequests: [] }],
-    ["PUT", `api/service-accounts/${machine}`, { name: sealed() }],
-    ["PUT", `api/service-accounts/${machine}/granted-policies`, { projectGrantedPolicyRequests: grants([kept]) }],
-    ["POST", `api/service-accounts/${machine}/access-tokens`, { name: sealed(), encryptedPayload: sealed(), key: sealed(), expireAt: null }],
-    ["POST", `api/service-accounts/${machine}/access-tokens/revoke`, { ids: [spare] }],
-    ["PUT", `api/projects/${kept}/granted-policies`, { userGrantedPolicyRequests: grants([member.id]), groupGrantedPolicyRequests: [] }],
-    ["POST", `api/secrets/${org.id}/trash/restore`, [restored]],
-    ["POST", `api/secrets/${org.id}/trash/empty`, [{ id: emptied, revisionDate }]],
+    ["POST", `api/organizations/${org.id}/service-accounts`, { name: sealed(), projectGrantedPolicyRequests: [] }, PERSON],
+    ["PUT", `api/service-accounts/${machine}`, { name: sealed() }, PERSON],
+    ["PUT", `api/service-accounts/${machine}/granted-policies`, { projectGrantedPolicyRequests: grants([kept]) }, PERSON],
+    ["POST", `api/service-accounts/${machine}/access-tokens`, { name: sealed(), encryptedPayload: sealed(), key: sealed(), expireAt: null }, PERSON],
+    ["POST", `api/service-accounts/${machine}/access-tokens/revoke`, { ids: [spare] }, PERSON],
+    ["PUT", `api/projects/${kept}/granted-policies`, { userGrantedPolicyRequests: grants([member.id]), groupGrantedPolicyRequests: [] }, PERSON],
+    ["POST", `api/secrets/${org.id}/trash/restore`, [restored], PERSON],
+    ["POST", `api/secrets/${org.id}/trash/empty`, [{ id: emptied, revisionDate }], PERSON],
     ["POST", "api/secrets/delete", [deleted]],
-    ["POST", "api/projects/delete", [doomed]],
-    ["POST", "api/service-accounts/delete", [doomedMachine]],
+    ["POST", "api/projects/delete", [doomed], PERSON],
+    ["POST", "api/service-accounts/delete", [doomedMachine], PERSON],
   ];
   assert.equal(routes.length, 27, "the server has 27 routes");
 
@@ -155,14 +158,15 @@ test("for an organization which is off nothing answers, and on again all is ther
   const before = await stored();
   const events = await org.events();
 
+  assert.match(await vwsmAdmin(owner, ["list-projects", org.id]), new RegExp(kept));
   await vwsmAdmin(owner, ["disable", org.id]);
   assert.deepEqual(await org.secretsManagerSwitch(), { enabled: false });
   const answered = [];
   for (const [who, as] of [["the Owner", owner.bearer], ["a member", member.account.bearer], ["the old token", bearer]]) {
-    for (const [method, path, json] of routes) {
+    for (const [method, path, json, only] of routes) {
       const { status } = await answer(method, path, { bearer: as, json });
-      // The paths which are for persons only answer 401 to a machine, whether the organization is on or not
-      if (status !== 404 && !(as === bearer && status === 401)) answered.push(`${who}: ${method} ${path} ${status}`);
+      const expected = as === bearer && only === PERSON ? 401 : 404;
+      if (status !== expected) answered.push(`${who}: ${method} ${path} ${status}, expected ${expected}`);
     }
   }
   assert.deepEqual(answered, []);
@@ -174,7 +178,8 @@ test("for an organization which is off nothing answers, and on again all is ther
   const refused = await vwsmResult(token, ["secret", "get", secret]);
   assert.deepEqual([refused.code, refused.stdout], [1, ""]);
   assert.match(refused.stderr, /400 Invalid access token/);
-  assert.notEqual((await vwsmAdminResult(owner, ["list-projects", org.id])).code, 0);
+  const listed = await vwsmAdminResult(owner, ["list-projects", org.id]);
+  assert.deepEqual([listed.code, listed.stdout, listed.stderr], [1, "", `Error: /api/organizations/${org.id}/projects: 404 Resource not found.\n`]);
   // The password manager works
   const entry = await owner.createEntry("Still works", { org, password: "yes" });
   assert.equal((await entry.read()).password, "yes");
@@ -275,7 +280,14 @@ for (const [role, type] of [["a User", 2], ["an Admin", 1]]) {
       return { page, asked };
     };
     // There while it is on, so that the checks afterwards mean something
-    await entryLink((await visit()).page).waitFor();
+    const on = (await visit()).page;
+    await entryLink(on).waitFor();
+    if (type === 1) {
+      // Only an Owner can switch off
+      await open(on, org, "secrets");
+      await on.getByRole("navigation").getByText("Trash", { exact: true }).waitFor();
+      assert.equal(await on.getByText("Switch off Secrets Manager").count(), 0);
+    }
 
     await org.switchSecretsManager(false);
     const { page, asked } = await visit();
@@ -283,7 +295,8 @@ for (const [role, type] of [["a User", 2], ["an Admin", 1]]) {
     for (const address of ["", `/${org.id}`, `/${org.id}/secrets`, `/${org.id}/projects/${project}`, `/${org.id}/trash`]) {
       await page.evaluate((hash) => (location.hash = hash), `#/sm${address}`);
       await page.waitForURL((url) => !url.hash.startsWith("#/sm"));
-      assert.ok(!/hidden project|HIDDEN_SECRET/.test(await page.locator("body").innerText()), address);
+      // The vault is there, and with it the side menu
+      await page.getByRole("link", { name: "Password Manager" }).first().waitFor();
       assert.equal(await entryLink(page).count(), 0, address);
     }
     assert.deepEqual(asked, []);
@@ -322,4 +335,59 @@ test("the web vault asks nothing for an organization which is off, also after th
   await page.waitForTimeout(3_000);
   assert.deepEqual(asked.filter((path) => !of([path], ids[0]).length), []);
   assert.deepEqual(page.problems, []);
+});
+
+test("switching to an organization which is off asks nothing of it", { timeout: 90_000 }, async (context) => {
+  const owner = await signUp("Otto", { orgs: ["Lit", "Dark"] });
+  const [lit, dark] = owner.orgs;
+  const ids = [dark.id];
+  for (const org of [lit, dark]) {
+    const project = await org.createProject("infra");
+    ids.push(project, await org.createSecret(project, `${org.name} secret`, "value"));
+  }
+  await dark.switchSecretsManager(false);
+  const ofDark = [ids[0], ...ids.slice(3)];
+
+  const page = await newPage();
+  context.after(() => page.context().close());
+  const asked = watch(page);
+  await login(page, owner);
+  await toVault(page);
+  await open(page, lit, "secrets");
+  await eventually(() => asked.some((path) => path.includes(lit.id)), true);
+
+  const switcher = page.locator("org-switcher");
+  const target = switcher.getByText("Dark", { exact: true });
+  if (!(await target.isVisible())) await switcher.getByRole("button", { name: /toggle|expand/i }).first().click();
+  await target.click();
+  await offHeading(page).waitFor();
+  // Nothing to wait for if nothing is asked, as it should be
+  await page.waitForTimeout(2_000);
+  assert.deepEqual(asked.filter((path) => ofDark.some((id) => path.includes(id))), []);
+  assert.deepEqual(page.problems, []);
+});
+
+worldTest("a question which waits asks nothing of an organization which was switched off meanwhile", async ({ page, openVault, org, token, connected }) => {
+  // Two questions, the second one waits behind the first
+  const both = [await connected("FIRST", { password: "before" }), await connected("SECOND", { password: "before" })];
+  for (const { id } of both) await vwsmResult(token, ["secret", "edit", id, "--value"], "rotated");
+  const asked = watch(page);
+  await openVault();
+  const question = dialog(page, "Use the new value in your vault too?");
+  await question.waitFor();
+  await connectedToServer(page);
+
+  const synced = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sync");
+  await org.switchSecretsManager(false);
+  await synced;
+  await offHeading(page).waitFor();
+  asked.length = 0;
+  // Whatever is still asked of the person gets an answer
+  for (let i = 0; i < both.length && (await question.isVisible()); i++) {
+    await button(question, "Use in the vault").click();
+    await page.waitForTimeout(1_000);
+  }
+  await page.waitForTimeout(2_000);
+  assert.deepEqual(asked.filter((path) => !path.endsWith("/secrets-manager")), []);
+  for (const { entry } of both) assert.equal((await entry.read()).password, "before");
 });

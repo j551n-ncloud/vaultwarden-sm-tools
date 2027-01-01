@@ -63,10 +63,13 @@ function stop() {
 const lines = (log, pattern) => log.split("\n").filter((line) => pattern.test(line)).join("\n");
 
 // Not the function of the helpers, which passes on to a server with HTTPS
-const vwsm = (token, ...args) =>
+const vwsm = (token, ...args) => vwsmWith("", token, ...args);
+
+const vwsmWith = (input, token, ...args) =>
   execFileSync(program, args, {
+    input,
     env: { PATH: process.env.PATH, HOME: folder, VWSM_SERVER: server, VWSM_ACCESS_TOKEN: token, VWSM_STATE_DIR: "none" },
-    encoding: "utf8", timeout: 60_000, stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8", timeout: 60_000, stdio: ["pipe", "pipe", "pipe"],
   }).trim();
 
 /** One query on a copy of the data folder: SQLite in the container can't open a database any more which was opened from outside. */
@@ -89,7 +92,7 @@ async function flags(account, org) {
 }
 
 test("the new image on the data of the production image", { timeout: 900_000 }, async (t) => {
-  let anna, ben, org, unused, before, token, shared, personal;
+  let anna, ben, org, unused, before, token, writer, shared, personal;
   const secrets = {};
   // Each step needs what the ones before it have done
   let failed = false;
@@ -126,6 +129,8 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     await org.connect(secrets.fromOwnEntry, personal);
     const machine = await org.createMachine("gitlab-runner", { [apps]: "read", [grafana]: "read" });
     token = await org.createToken(machine, "ci");
+    // May change the connected entry
+    writer = await org.createToken(await org.createMachine("rotator", { [grafana]: "write" }, true), "ci");
     ben = await org.addMember("Ben");
     before = await state();
     assert.deepEqual(before.values, { plain: "plain value", fromOrgEntry: "db pass", fromOwnEntry: "mail pass" });
@@ -166,6 +171,38 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     for (const table of ["sm_user_access_policies", "sm_group_access_policies"]) {
       assert.deepEqual(query(`SELECT count(*) AS n FROM ${table}`), [{ n: 0 }], table);
     }
+  });
+
+  // The most likely emergency: an update, a problem, the image of before, and the new one again
+  await step("Back to the production image and forward again, every connection counts as before", async () => {
+    await start(ours);
+    await anna.login();
+    // Like the web vault does for the changed personal entry, so that both are in sync before
+    await org.connect(secrets.fromOwnEntry, personal);
+    const links = async () => [await org.linkState(secrets.fromOrgEntry), await org.linkState(secrets.fromOwnEntry)];
+    const counted = await links();
+    assert.deepEqual(counted, ["synced", "synced"]);
+    assert.equal(lines(stop(), /panicked|\[ERROR\]/), "");
+
+    await start(production);
+    await anna.login();
+    vwsmWith("db pass, rotated", writer, "secret", "edit", secrets.fromOrgEntry, "--value");
+    // The Owner syncs: the secrets get what the entries have, and the connections are stored again
+    await personal.edit({ password: "mail pass, third" });
+    await org.connect(secrets.fromOwnEntry, personal);
+    await org.connect(secrets.fromOrgEntry, shared);
+    assert.equal(lines(stop(), /panicked/), "");
+
+    await start(ours);
+    await anna.login();
+    assert.deepEqual(await links(), counted);
+    assert.equal(vwsm(token, "secret", "get", secrets.fromOrgEntry), "db pass, rotated");
+    assert.equal(vwsm(token, "secret", "get", secrets.fromOwnEntry), "mail pass, third");
+    assert.equal((await shared.read()).password, "db pass, rotated");
+    await personal.edit({ password: "mail pass, fourth" });
+    assert.equal(await org.linkState(secrets.fromOwnEntry), "vaultChanged");
+    assert.equal(lines(stop(), /panicked|\[ERROR\]/), "");
+    assert.deepEqual(query("SELECT count(*) AS n FROM sm_secret_links WHERE owner_member_uuid IS NOT NULL"), [{ n: 2 }]);
   });
 
   // A run of its own, since the server logs refusals as errors

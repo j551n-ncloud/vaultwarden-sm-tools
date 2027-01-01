@@ -64,6 +64,11 @@ vwsm() {
 # A server of its own with an empty database, only for these tests
 end_to_end() {
   local folder=$logs/server port=8391 result=0 pid
+  # A server which is left over would answer in place of the new one, and the tests would pass against it
+  if curl --silent --max-time 5 --output /dev/null "http://127.0.0.1:$port/alive"; then
+    echo "Port $port is in use, stop what listens there"
+    return 1
+  fi
   # In its own folder and without any other setting, so that it never uses the .env file or the database of a real one
   mkdir "$folder" && cd "$folder" || return
   env -i PATH=/usr/bin:/bin HOME="$folder" DATA_FOLDER="$folder" ROCKET_ADDRESS=127.0.0.1 ROCKET_PORT=$port \
@@ -79,7 +84,8 @@ end_to_end() {
     echo "The server did not start, see $logs/server.log"
     result=1
   fi
-  kill "$pid"
+  # It has to be the new server which answered
+  kill "$pid" || result=1
   wait "$pid"
   if grep "panicked at" "$logs/server.log"; then result=1; fi
   return $result

@@ -846,10 +846,13 @@ impl UserSession {
             let mut named = entries
                 .into_iter()
                 .map(|(id, write)| {
-                    let (_, name) = all.iter().find(|(other, _)| *other == id)?;
+                    let at = all.iter().position(|(other, _)| *other == id)?;
+                    let stored: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
                     Some(AccessEntry {
                         kind,
-                        name: name.clone(),
+                        name: all[at].1.clone(),
+                        // Among all of the organization, also those without an entry
+                        printed: names::listed(&stored, at, kind == "member"),
                         write,
                     })
                 })
@@ -1006,6 +1009,8 @@ pub struct AccessEntry {
     /// Email of the member or name of the group
     pub name: String,
     pub write: bool,
+    /// The name as [`names::listed`] writes it
+    pub printed: String,
 }
 
 /// The entries of a project: the id of the membership or group, and whether it allows writing.

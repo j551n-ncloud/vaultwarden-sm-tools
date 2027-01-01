@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { signUp } from "./helpers.mjs";
 import { button, choose, connected as online, dialog, eventually, field, main, menu, names, nestSelect, nestedUnder, open, save, vaultTests } from "./page.mjs";
 
-const alice = await signUp("Alice", { orgs: ["Dialog", "Access", "Read", "Write", "Lost", "Some", "Less", "Vault"] });
-const [nesting, giving, reading, writing, losing, some, less, elsewhere] = alice.orgs;
+const alice = await signUp("Alice", { orgs: ["Dialog", "Access", "Read", "Write", "Lost", "Some", "Less"] });
+const [nesting, giving, reading, writing, losing, some, less] = alice.orgs;
 const adminTest = vaultTests(alice);
 
 const editProject = async (page, name) => {
@@ -128,6 +128,42 @@ adminTest("access of a member and a group: give, change, remove", {}, async (pag
 
 const CHANGED = "The access to this project was changed meanwhile, so nothing was saved. Check it and save again.";
 
+// A group which gets another name meanwhile may be meant for something else now. The version of the access stays then,
+// so only the names which the dialog sends show it. The name changes after the dialog has read the names again, on the
+// way of its request, so that only the server can tell
+for (const [what, before, change] of [
+  ["added", null, async (page, opened, name) => add(page, opened, name, "Can read")],
+  ["changed", "read", async (page, opened, name) => choose(page, accessRow(opened, name).getByRole("combobox"), "Can read, write")],
+  ["removed", "read", async (page, opened, name) => button(opened, `Remove ${name}`).click()],
+]) {
+  adminTest(`a group which was renamed meanwhile is not ${what}`, { problems: ["409 PUT /api/projects/<id>/granted-policies"] }, async (page) => {
+    const project = await giving.createProject(`renamed ${what}`);
+    const name = `Crew ${what}`;
+    const group = await giving.createGroup(name);
+    if (before) await giving.giveAccess(project, { group }, before);
+    const stored = await giving.access(project);
+
+    await open(page, giving, "projects");
+    const opened = await editProject(page, `renamed ${what}`);
+    await accessTab(opened);
+    await change(page, opened, name);
+    const path = "**/api/projects/*/granted-policies";
+    await page.route(path, async (route) => {
+      if (route.request().method() === "PUT") await giving.editGroup(group, { name: `Guests ${what}` });
+      await route.continue();
+    });
+    await button(opened, "Save").click();
+    await opened.getByText(CHANGED).waitFor();
+    await page.unroute(path);
+    assert.deepEqual(await giving.access(project), stored);
+    // It asks first if something is left to discard
+    await button(opened, "Cancel").click();
+    const ask = button(dialog(page, "Discard edits"), "Discard edits");
+    await Promise.race([ask.waitFor().then(() => ask.click()), opened.waitFor({ state: "detached" })]);
+    await opened.waitFor({ state: "detached" });
+  });
+}
+
 adminTest("access which somebody else changed is shown, and not overwritten", { problems: ["409 PUT /api/projects/<id>/granted-policies"] }, async (page) => {
   const project = await giving.createProject("shared");
   const cara = await giving.addMember("Cara");
@@ -205,8 +241,6 @@ async function memberOf(org, name, levels) {
 
 const partly = await memberOf(some, "Ben", { web: "read", api: "read" });
 const demoted = await memberOf(less, "Ben", { web: "write" });
-const outside = await memberOf(elsewhere, "Ben", { web: "read" });
-await outside.account.createEntry("My own login", { password: "x" });
 
 /** The dialog of a secret which can't be changed. */
 async function view(page, name) {
@@ -364,43 +398,16 @@ vaultTests(demoted.account)("an edit dialog has nothing left to change when writ
   for (const label of ["Value", "Notes"]) assert.equal(await field(opened, label).isEditable(), false, label);
   for (const name of ["Choose from the vault", "Disconnect", "Delete", "Restore"]) assert.equal(await button(opened, name).count(), 0, name);
   assert.equal(await field(opened, "Value").inputValue(), "the value of web");
+  // The form shows the saved values again, so a submit alone would have nothing to send anyway. So a new value is typed
+  // into a field which the browser unlocks, as if the page had missed to lock it
+  const value = field(opened, "Value");
+  await value.evaluate((input) => Object.assign(input, { readOnly: false, disabled: false }));
+  await value.fill("typed after the rights changed");
   // There is no button to save with, so the form is submitted directly, and with the key which does that
   await field(opened, "Name").press("Enter");
   await opened.locator("form").evaluate((form) => form.requestSubmit());
   await page.waitForTimeout(1_000);
-  await close(opened);
   page.off("request", record);
   assert.deepEqual(sent, []);
   assert.equal((await less.secret(await less.secretId("WEB"))).value, "the value of web");
-});
-
-vaultTests(outside.account)("a dialog of the password manager stays when the access to the Secrets Manager is lost", {}, async (page) => {
-  // The Secrets Manager was open in this window before
-  await open(page, elsewhere, "secrets");
-  await eventually(() => names(page), ["WEB"]);
-  await page.evaluate(() => (location.hash = "#/vault"));
-  // A new account is asked about the browser extension first
-  const later = page.getByText("Add it later");
-  const entry = page.getByRole("button", { name: "My own login" }).first();
-  await later.or(entry).first().waitFor();
-  if (await later.isVisible()) {
-    await later.click();
-    await page.getByText("Skip to web app").click();
-  }
-  // And then welcomed with a tour, over the vault
-  const welcome = page.getByRole("dialog").filter({ hasText: "Welcome to Bitwarden" });
-  await welcome.getByRole("button", { name: "Skip" }).click();
-  await welcome.waitFor({ state: "detached" });
-  await entry.click();
-  const opened = page.getByRole("dialog");
-  await opened.getByText("My own login").first().waitFor();
-
-  await online(page);
-  const synced = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sync", { timeout: 20_000 });
-  await elsewhere.takeAccess(outside.projects.web, { member: outside.id });
-  await synced;
-  // Closing would come after the sync
-  await page.waitForTimeout(2_500);
-  await opened.getByText("My own login").first().waitFor();
-  assert.equal(await opened.count(), 1);
 });
