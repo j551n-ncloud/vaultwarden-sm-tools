@@ -348,6 +348,9 @@ To turn off the saved session, set `VWSM_STATE_DIR=none`.
 To end a saved session, revoke the access token: `vwsm admin revoke-token <machine> <token>`.
 The server then refuses the session, and the tool deletes the file.
 
+If the server answers that something does not exist, the tool logs in again to check the access token.
+An organization which is switched off refuses this login.
+
 WARNING: A person who has your access token and your file can use the saved session.
 On a shared computer, do these steps:
 

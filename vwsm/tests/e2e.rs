@@ -2146,7 +2146,7 @@ fn a_refused_login_after_a_saved_session_is_not_taken_for_an_outage() {
     let (server, requests) = serve(vec![
         ("200 OK", login),
         ("200 OK", json!({ "data": [{ "id": secret, "error": null }] })),
-        ("401 Unauthorized", json!({ "message": "Access token was revoked" })),
+        ("404 Not Found", json!({ "message": "Resource not found." })),
         ("400 Bad Request", json!({ "message": "Invalid access token" })),
     ]);
     let home = test_home(&Uuid::new_v4().to_string());
@@ -2167,6 +2167,84 @@ fn a_refused_login_after_a_saved_session_is_not_taken_for_an_outage() {
     let saved = home.join(".local/state/vwsm");
     assert_eq!(std::fs::read_dir(saved).unwrap().count(), 0, "the refused session is kept");
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn something_which_is_not_there_stays_not_found_with_a_saved_session() {
+    let (mut login, token) = fake_login();
+    login["expires_in"] = 3600.into();
+    let secret = Uuid::new_v4().to_string();
+    let missing = ("404 Not Found", json!({ "message": "Resource not found." }));
+    let (server, requests) = serve(vec![
+        ("200 OK", login.clone()),
+        ("200 OK", json!({ "data": [{ "id": secret, "error": null }] })),
+        // The token still works, so the 404 is the answer, and the request is not made again
+        missing.clone(),
+        ("200 OK", login),
+        // Also if the login can't tell
+        missing,
+        ("429 Too Many Requests", json!({})),
+    ]);
+    let home = test_home(&Uuid::new_v4().to_string());
+    let delete = || {
+        at_home(env!("CARGO_BIN_EXE_vwsm"), &home)
+            .args(["secret", "delete", &secret])
+            .env("VWSM_SERVER", &server)
+            .env("VWSM_ACCESS_TOKEN", &token)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(stdout(&delete()), "");
+    for _ in 0..2 {
+        let output = delete();
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "Error: /api/secrets/delete: 404 Resource not found.\n");
+    }
+    assert_eq!(requests.try_iter().count(), 6);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[ignore = "needs a server with the switch per organization"]
+fn an_organization_which_is_off_refuses_its_machines_and_only_an_owner_switches() {
+    let (owner, admin) = sign_up("olive");
+    let (other, _) = sign_up("otto");
+    let org = &admin.orgs[0];
+    let project = admin.create_project(org, "infra").unwrap();
+    let secret = id(&create_secret(&admin.client, org, Some(&project), "DB_PASSWORD", "kept").unwrap()).to_string();
+    let machine = admin.create_machine(org, "ci", &[(&project, false)]).unwrap();
+    let token = admin.create_token(org, &machine, "ci", None).unwrap();
+    // Invited and confirmed as an Admin
+    add_member(&admin, org, &other, 1, || {});
+
+    let get = |state_dir: Option<&str>| {
+        let mut command = vwsm_command();
+        command.envs(state_dir.map(|dir| ("VWSM_STATE_DIR", dir)));
+        run_vwsm(command, &token, &["secret", "get", &secret], "")
+    };
+    // Also saves a session
+    assert_eq!(stdout(&get(None)), "kept\n");
+
+    let refused = vwsm_admin(&other, &["disable", &org.id]);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && error.contains("/secrets-manager: 404 "), "{error}");
+    assert_eq!(stdout(&get(Some("none"))), "kept\n");
+
+    assert_eq!(stdout(&vwsm_admin(&owner, &["disable", &org.id])), "");
+    // With the saved session and without one
+    for state_dir in [None, Some("none"), None] {
+        let output = get(state_dir);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Error: /identity/connect/token: 400 Invalid access token\n"
+        );
+    }
+    assert_token_refused(&token);
+    assert_status(list_projects(&admin.client, org), "404");
+
+    assert_eq!(stdout(&vwsm_admin(&owner, &["enable", &org.id])), "");
+    assert_eq!(stdout(&get(None)), "kept\n");
 }
 
 #[test]

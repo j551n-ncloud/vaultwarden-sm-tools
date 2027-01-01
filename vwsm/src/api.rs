@@ -112,6 +112,9 @@ impl Client {
 
     /// Makes the request once more after a new login, but only if it was refused with a saved session: the token may be
     /// revoked, the server restarted or the clock wrong. A 401 means that nothing was done.
+    ///
+    /// An organization which was switched off has no paths, so a saved session gets 404. A login then tells whether it
+    /// is that: if it is refused, that is the error. Otherwise the 404 stays, and nothing is made twice.
     fn call(
         &self,
         path: &str,
@@ -129,25 +132,43 @@ impl Client {
                 saved.store.save(&session, expires_in);
             }
             response = request(Some(saved.renewed.get_or_init(|| session.bearer)))?;
+        } else if response.status() == StatusCode::NOT_FOUND
+            && renewed.is_none()
+            && let Some(saved) = &self.saved
+        {
+            self.check_token(saved)?;
         }
         parse(path, response)
     }
 
+    /// Logs in, and keeps that session. An error only if the server refuses the token: after anything else, like too
+    /// many logins, the caller has the better answer.
+    fn check_token(&self, saved: &Saved) -> Result<()> {
+        let form = machine_form(&saved.id, &saved.client_secret);
+        let Ok((status, json)) = self.request_login(&form) else {
+            return Ok(());
+        };
+        if status == StatusCode::BAD_REQUEST {
+            saved.store.remove();
+            return check_login(status, &json, &form);
+        }
+        if status.is_success()
+            && let Ok((session, expires_in)) = machine_session(&json)
+        {
+            if let Some(expires_in) = expires_in {
+                saved.store.save(&session, expires_in);
+            }
+            let _ = saved.renewed.set(session.bearer);
+        }
+        Ok(())
+    }
+
     /// The session and for how many seconds it is valid, if the server says so.
     fn machine_login(&self, id: &str, client_secret: &str) -> Result<(Session, Option<i64>)> {
-        let form = [
-            ("grant_type", "client_credentials"),
-            ("scope", "api.secrets"),
-            ("client_id", id),
-            ("client_secret", client_secret),
-        ];
+        let form = machine_form(id, client_secret);
         let (status, json) = self.request_login(&form)?;
         check_login(status, &json, &form)?;
-        let session = Session {
-            bearer: text(&json, "access_token")?.to_owned(),
-            encrypted_payload: text(&json, "encrypted_payload")?.to_owned(),
-        };
-        Ok((session, json["expires_in"].as_i64()))
+        machine_session(&json)
     }
 
     fn request_login(&self, form: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
@@ -216,6 +237,23 @@ impl Client {
         };
         Ok(rpassword::prompt_password(prompt)?)
     }
+}
+
+fn machine_form<'a>(id: &'a str, client_secret: &'a str) -> [(&'a str, &'a str); 4] {
+    [
+        ("grant_type", "client_credentials"),
+        ("scope", "api.secrets"),
+        ("client_id", id),
+        ("client_secret", client_secret),
+    ]
+}
+
+fn machine_session(json: &Value) -> Result<(Session, Option<i64>)> {
+    let session = Session {
+        bearer: text(json, "access_token")?.to_owned(),
+        encrypted_payload: text(json, "encrypted_payload")?.to_owned(),
+    };
+    Ok((session, json["expires_in"].as_i64()))
 }
 
 fn check_login(status: StatusCode, json: &Value, form: &[(&str, &str)]) -> Result<()> {
