@@ -21,7 +21,6 @@ Status: proof of concept. Do not store real secrets with it.
 
 ## Limits
 
-- The server supports SQLite only.
 - The tool does not support accounts with V2 encryption.
 - Two-factor login supports an authenticator app and email codes. It does not support security keys, Duo or YubiKey.
 - For a machine account, the tool gives access only when it creates the account or a project.

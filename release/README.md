@@ -71,7 +71,9 @@ All files are in the folder `release`.
 The script writes one line for each test. The last line must be `All checks passed`.
 If a test fails, the line shows the file with the details.
 
-To run only some of the tests, add their names: `server`, `vwsm`, `ansible`, `web` or `browser`.
+To run only some of the tests, add their names: `server`, `vwsm`, `ansible`, `web`, `browser` or `databases`.
+The part `databases` runs only if you add its name.
+It needs the variables of [Test our image](#test-our-image).
 
 ## Build our image
 
@@ -116,7 +118,7 @@ The script removes all other files with the name `Dockerfile` from the folder. S
    If a step fails, read the message. It shows the unexpected lines and the path of the server log.
 4. To test an update, set the name of the image that your server uses now: `export PRODUCTION=<image>`.
 5. Run `node --test release/from-production.mjs`. Set `PORT` if the port 8389 is in use.
-6. If you use MySQL, MariaDB or PostgreSQL, get the database images:
+6. Get the database images:
 
    ```sh
    docker pull mysql:8.4
@@ -124,7 +126,18 @@ The script removes all other files with the name `Dockerfile` from the folder. S
    docker pull postgres:17
    ```
 
-7. Run `node --test release/databases.mjs`. This test uses the ports 8361 to 8363 of your computer.
+7. Set `PLAYWRIGHT_CORE`. The [guide of the browser tests](../web-vault-tests/README.md) tells you how.
+8. Run `node --test release/databases.mjs`, or run `release/check.sh databases`.
+
+`databases.mjs` tests our image with MySQL 8.4, MariaDB 11.8 and PostgreSQL 17. It needs `IMAGE`, `OFFICIAL`, `VWSM`,
+`PLAYWRIGHT_CORE` and Rust. It uses the ports 8361 to 8364 of your computer. On each database, it does these tests:
+
+- It changes from the official image to our image and back, without and with data of the Secrets Manager.
+- It runs the end-to-end tests of `vwsm`.
+- It runs the browser tests, one database after the other. This takes a long time.
+- With MySQL and MariaDB, it changes the default collation of the database before our image starts.
+
+For a quick run, set `PARTS=api`. The browser tests then run only the files that do not use a page.
 
 These tests make their own data. They do not use the data of your server.
 
@@ -139,6 +152,10 @@ CAUTION: The first start of our image changes the database. Make a backup before
    ```
 
 2. Stop Vaultwarden on the server: `docker compose stop`.
+
+   CAUTION: With MySQL, MariaDB or PostgreSQL, the data folder does not contain the database.
+   Also make a backup of the database with its own tools, for example `mysqldump`, `mariadb-dump` or `pg_dump`.
+
 3. Copy the data folder. The name of the copy contains the date and the time:
 
    ```sh
@@ -165,10 +182,10 @@ An update switches it on for each organization that already has a project, a sec
 If the data folder contains the file `config.json`, a person saved settings on the admin page.
 These settings replace the settings in the Compose file. Change them on the admin page.
 
-The Secrets Manager operates only with SQLite. With MySQL or PostgreSQL, it is off.
-The test `databases.mjs` checks the password vault of our image with MySQL 8.4, MariaDB 11.8 and PostgreSQL 17.
-It also checks the change from the official image to our image, and back.
-No test used a browser or a large quantity of data with these databases.
+The Secrets Manager operates with SQLite, MySQL, MariaDB and PostgreSQL.
+The test `databases.mjs` uses MySQL 8.4, MariaDB 11.8 and PostgreSQL 17.
+No test used other versions, a cluster, a read replica or a large quantity of data.
+With MySQL, do not set `binlog_format` to `STATEMENT`. The Secrets Manager then cannot save anything.
 
 CAUTION: With MySQL or PostgreSQL, two servers that start at the same time after an update can stop with an error.
 Start one server first. The official image has the same limit.
@@ -235,9 +252,12 @@ An old version does not know the new structure of the database.
 5. Start Vaultwarden: `docker compose up -d`.
 6. Log in to the web vault and open one of your entries.
 
-The official image ignores the tables of the Secrets Manager. You can remove them:
+The official image ignores the tables of the Secrets Manager. You can remove them.
+The steps depend on the database.
 
 CAUTION: These steps delete all secrets permanently.
+
+With SQLite:
 
 1. Stop Vaultwarden: `docker compose stop`.
 2. Copy the data folder: `cp -a data "data-$(date +%F-%H%M)"`.
@@ -268,9 +288,40 @@ CAUTION: These steps delete all secrets permanently.
 
 5. Start Vaultwarden: `docker compose up -d`.
 
+With MySQL, MariaDB or PostgreSQL:
+
+CAUTION: The copy of the data folder does not contain the database. Make a backup of the database before you continue.
+
+1. Stop Vaultwarden: `docker compose stop`.
+2. Make a backup of the database with its own tools.
+3. Copy the two `down.sql` files to the computer that can reach the database, with the names from the table above.
+   Take them from `migrations/mysql` for MySQL and MariaDB, or from `migrations/postgresql` for PostgreSQL.
+4. Run the command for your database. Replace the words in angle brackets. It runs `down-access.sql` first.
+
+   PostgreSQL:
+
+   ```sh
+   test -s down-access.sql && test -s down.sql &&
+     { cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000');"; } |
+     psql -v ON_ERROR_STOP=1 --single-transaction -h <server> -U <user> <database>
+   ```
+
+   MySQL, or MariaDB with `mariadb` in place of `mysql`:
+
+   ```sh
+   test -s down-access.sql && test -s down.sql &&
+     { cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000');"; } |
+     mysql -h <server> -u <user> -p <database>
+   ```
+
+5. If the command fails, restore the backup of the database. MySQL and MariaDB cannot undo the statements that ran.
+6. Start Vaultwarden: `docker compose up -d`.
+
 ### Way B: restore the backup
 
 CAUTION: You lose all passwords that a person saved after the backup. Export your vault before you do these steps.
+
+With MySQL, MariaDB or PostgreSQL, also restore the backup of the database with its own tools.
 
 1. Stop Vaultwarden: `docker compose stop`.
 2. Move the data folder: `mv data "data-$(date +%F-%H%M)"`.
