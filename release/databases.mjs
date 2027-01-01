@@ -1,5 +1,6 @@
 // IMAGE=<ours> OFFICIAL=vaultwarden/server:1.38.0 node --test release/databases.mjs
-// Also needs VWSM and PLAYWRIGHT_CORE. PARTS=api leaves out the tests in the browser. See README.md.
+// Also needs VWSM and PLAYWRIGHT_CORE. PARTS=api leaves out the tests in the browser. DATABASES=postgres (a list with
+// commas) runs only these. See README.md.
 
 import assert from "node:assert/strict";
 import { execFile, execFileSync, spawn } from "node:child_process";
@@ -792,7 +793,11 @@ after(() => {
 
 // The helpers read SM_SERVER once, on import. Give each port its own module before starting the tests together.
 const databases = [];
-for (const image of ["mysql:8.4", "mariadb:11.8", "postgres:17"]) {
+const IMAGES = ["mysql:8.4", "mariadb:11.8", "postgres:17"];
+const wanted = process.env.DATABASES?.split(",") ?? IMAGES.map((image) => image.split(":")[0]);
+const unknown = wanted.filter((engine) => !IMAGES.some((image) => image.startsWith(`${engine}:`)));
+if (unknown.length) throw new Error(`Unknown DATABASES: ${unknown}`);
+for (const image of IMAGES.filter((image) => wanted.includes(image.split(":")[0]))) {
   const port = 8361 + databases.length;
   process.env.SM_SERVER = `http://127.0.0.1:${port}`;
   const client = await import(`../web-vault-tests/helpers.mjs?port=${port}`);

@@ -140,6 +140,7 @@ The script removes all other files with the name `Dockerfile` from the folder. S
 - With MySQL and MariaDB, it changes the default collation of the database before our image starts.
 
 For a quick run, set `PARTS=api`. The browser tests then run only the files that do not use a page.
+To test only some databases, set `DATABASES`, for example `DATABASES=postgres` or `DATABASES=mysql,mariadb`.
 
 These tests make their own data. They do not use the data of your server.
 
