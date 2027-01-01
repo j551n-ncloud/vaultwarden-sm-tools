@@ -2045,13 +2045,15 @@ fn fake_login() -> (Value, String) {
     (login, token.to_string())
 }
 
-/// Gives these answers, one for each request, and sends on what was asked: the first line and the authorization.
+/// Gives these answers, one for each request, and sends on what was asked: the first line and the authorization. A
+/// request beyond them gets a 500 and is sent on too, so that a test which counts sees it.
 fn serve(answers: Vec<(&'static str, Value)>) -> (String, Receiver<(String, String)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (asked, requests) = mpsc::channel();
     std::thread::spawn(move || {
-        for (status, body) in answers {
+        let extra = std::iter::repeat_with(|| ("500 Internal Server Error", json!({ "message": "one too many" })));
+        for (status, body) in answers.into_iter().chain(extra) {
             let mut stream = BufReader::new(listener.accept().unwrap().0);
             let (mut length, mut first, mut authorization) = (0, String::new(), String::new());
             loop {
@@ -2147,6 +2149,8 @@ fn a_refused_login_after_a_saved_session_is_not_taken_for_an_outage() {
         ("200 OK", login),
         ("200 OK", json!({ "data": [{ "id": secret, "error": null }] })),
         ("404 Not Found", json!({ "message": "Resource not found." })),
+        // The list of the projects is not there either, so a login tells
+        ("404 Not Found", json!({ "message": "Resource not found." })),
         ("400 Bad Request", json!({ "message": "Invalid access token" })),
     ]);
     let home = test_home(&Uuid::new_v4().to_string());
@@ -2163,28 +2167,27 @@ fn a_refused_login_after_a_saved_session_is_not_taken_for_an_outage() {
     assert!(!output.status.success());
     assert_eq!(String::from_utf8(output.stderr).unwrap(), "Error: /identity/connect/token: 400 Invalid access token\n");
     // One login, and nothing is tried again after it was refused
-    assert_eq!(requests.try_iter().count(), 4);
+    let asked: Vec<_> = requests.try_iter().map(|(line, _)| line).collect();
+    assert_eq!(asked.len(), 5);
+    assert_eq!(asked[3], "GET /api/organizations/org/projects HTTP/1.1");
     let saved = home.join(".local/state/vwsm");
     assert_eq!(std::fs::read_dir(saved).unwrap().count(), 0, "the refused session is kept");
     std::fs::remove_dir_all(home).unwrap();
 }
 
 #[test]
-fn something_which_is_not_there_stays_not_found_with_a_saved_session() {
+fn secrets_which_are_not_there_cost_no_login() {
+    const MISSING: usize = 12;
     let (mut login, token) = fake_login();
     login["expires_in"] = 3600.into();
     let secret = Uuid::new_v4().to_string();
-    let missing = ("404 Not Found", json!({ "message": "Resource not found." }));
-    let (server, requests) = serve(vec![
-        ("200 OK", login.clone()),
-        ("200 OK", json!({ "data": [{ "id": secret, "error": null }] })),
-        // The token still works, so the 404 is the answer, and the request is not made again
-        missing.clone(),
-        ("200 OK", login),
-        // Also if the login can't tell
-        missing,
-        ("429 Too Many Requests", json!({})),
-    ]);
+    let mut answers = vec![("200 OK", login), ("200 OK", json!({ "data": [{ "id": secret, "error": null }] }))];
+    for _ in 0..MISSING {
+        answers.push(("404 Not Found", json!({ "message": "Resource not found." })));
+        // The list of the projects is there, so the organization is on
+        answers.push(("200 OK", json!({ "data": [] })));
+    }
+    let (server, requests) = serve(answers);
     let home = test_home(&Uuid::new_v4().to_string());
     let delete = || {
         at_home(env!("CARGO_BIN_EXE_vwsm"), &home)
@@ -2195,12 +2198,14 @@ fn something_which_is_not_there_stays_not_found_with_a_saved_session() {
             .unwrap()
     };
     assert_eq!(stdout(&delete()), "");
-    for _ in 0..2 {
+    for _ in 0..MISSING {
         let output = delete();
         assert!(!output.status.success());
         assert_eq!(String::from_utf8(output.stderr).unwrap(), "Error: /api/secrets/delete: 404 Resource not found.\n");
     }
-    assert_eq!(requests.try_iter().count(), 6);
+    let asked: Vec<_> = requests.try_iter().map(|(line, _)| line).collect();
+    assert_eq!(asked.iter().filter(|line| line.contains("/identity/")).count(), 1, "a missing secret costs a login");
+    assert_eq!(asked.len(), 2 + 2 * MISSING, "{asked:?}");
     std::fs::remove_dir_all(home).unwrap();
 }
 

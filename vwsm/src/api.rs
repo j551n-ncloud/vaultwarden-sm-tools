@@ -45,6 +45,10 @@ pub struct Client {
 
 /// What it takes to log in again if the server doesn't accept a saved session any more.
 struct Saved {
+    /// The organization of the machine account
+    org: String,
+    /// Whether a 404 was looked into already, which is done once
+    checked: OnceLock<()>,
     id: String,
     client_secret: String,
     store: Store,
@@ -113,8 +117,7 @@ impl Client {
     /// Makes the request once more after a new login, but only if it was refused with a saved session: the token may be
     /// revoked, the server restarted or the clock wrong. A 401 means that nothing was done.
     ///
-    /// An organization which was switched off has no paths, so a saved session gets 404. A login then tells whether it
-    /// is that: if it is refused, that is the error. Otherwise the 404 stays, and nothing is made twice.
+    /// An organization which was switched off has no paths, so a saved session gets 404, see [`Self::check_switched_off`].
     fn call(
         &self,
         path: &str,
@@ -136,14 +139,25 @@ impl Client {
             && renewed.is_none()
             && let Some(saved) = &self.saved
         {
-            self.check_token(saved)?;
+            self.check_switched_off(saved)?;
         }
         parse(path, response)
     }
 
-    /// Logs in, and keeps that session. An error only if the server refuses the token: after anything else, like too
-    /// many logins, the caller has the better answer.
-    fn check_token(&self, saved: &Saved) -> Result<()> {
+    /// After a 404: is it that, or is the whole organization off? Most of the time something is just not there, and logins
+    /// are limited. So the list of projects is asked first, which only answers 404 for an organization which is off, and
+    /// only then a login tells. An error only if that login is refused: the 404 stays otherwise, and nothing is made
+    /// twice.
+    fn check_switched_off(&self, saved: &Saved) -> Result<()> {
+        if saved.checked.set(()).is_err() {
+            return Ok(());
+        }
+        let url = format!("{}/api/organizations/{}/projects", self.server, saved.org);
+        let bearer = self.bearer.as_deref().unwrap_or_default();
+        let list = self.agent.get(url).header("Authorization", format!("Bearer {bearer}")).call();
+        if !list.is_ok_and(|list| list.status() == StatusCode::NOT_FOUND) {
+            return Ok(());
+        }
         let form = machine_form(&saved.id, &saved.client_secret);
         let Ok((status, json)) = self.request_login(&form) else {
             return Ok(());
@@ -151,14 +165,6 @@ impl Client {
         if status == StatusCode::BAD_REQUEST {
             saved.store.remove();
             return check_login(status, &json, &form);
-        }
-        if status.is_success()
-            && let Ok((session, expires_in)) = machine_session(&json)
-        {
-            if let Some(expires_in) = expires_in {
-                saved.store.save(&session, expires_in);
-            }
-            let _ = saved.renewed.set(session.bearer);
         }
         Ok(())
     }
@@ -1161,6 +1167,8 @@ impl MachineSession {
         {
             client.bearer = Some(bearer);
             client.saved = Some(Saved {
+                org: org.id.clone(),
+                checked: OnceLock::new(),
                 id,
                 client_secret,
                 store,
