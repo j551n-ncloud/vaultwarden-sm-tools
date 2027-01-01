@@ -23,6 +23,8 @@ Status: proof of concept. Do not store real secrets with it.
 
 - The server supports SQLite only.
 - The tool does not support accounts with V2 encryption.
+- An encrypted text does not say which field or which secret it belongs to. This is part of the Bitwarden format.
+- Thus a server that an attacker controls can show a value as a name, or give one secret the value of another.
 - Two-factor login supports an authenticator app and email codes. It does not support security keys, Duo or YubiKey.
 - For a machine account, the tool gives access only when it creates the account or a project.
 - The tool never removes or changes the access of a machine account.
@@ -44,6 +46,41 @@ Status: proof of concept. Do not store real secrets with it.
 5. Set the address of the server: `export VWSM_SERVER=https://vault.example.com`.
 
 The server address must use `https`. The tool accepts `http` only for `localhost`, `127.0.0.1` and `[::1]`.
+
+### A server with a private certificate authority
+
+A certificate authority (CA) signs the certificate of a server. The tool trusts the public CAs that are built into it.
+It does not use the certificate store of the system, or `SSL_CERT_FILE`.
+
+1. Get the certificate of your CA as a PEM file, for example `homelab-ca.pem`.
+2. Set the path of the file: `export VWSM_CA_FILE=/etc/ssl/homelab-ca.pem`.
+3. Run `vwsm projects` to test the connection.
+
+The tool then trusts the CAs in this file and the public CAs. The file can contain more than one certificate.
+If the tool cannot read or use the file, it stops before it sends a request.
+No setting turns the certificate check off.
+
+CAUTION: The owner of a CA in this file can pretend to be your server. Protect the file against changes.
+
+### Time limits
+
+Each request has a time limit, so that a job without a person never hangs.
+
+| Limit | Time |
+|---|---|
+| Connection, with TLS | 15 seconds |
+| Whole request, with the answer | 60 seconds |
+
+To change the limit for a whole request, set `VWSM_REQUEST_TIMEOUT` to a number of seconds from 1 to 3600.
+A command can send more than one request, and the limit applies to each one.
+If the time runs out, the tool prints an error that starts with `Error: timeout` and exits with code 1.
+A change that the tool sent can still be done on the server. Read the secret again before you repeat the change.
+
+The [Ansible plugin](https://github.com/j551n-ncloud/vaultwarden-sm-ansible) has its own limit, `VWSM_TIMEOUT`, for the whole lookup.
+
+### Wrong arguments
+
+For wrong arguments, the tool exits with code 2. The error does not repeat what you typed, because it can be a secret.
 
 ## Use as a person
 
@@ -320,9 +357,10 @@ Use `vwsm run` instead.
 1. Run `vwsm secret edit <secret> --value`. The tool asks for the new value.
 2. In a script, send the value through stdin: `<command> | vwsm secret edit <secret> --value`.
    For a value with several lines, send a file: `vwsm secret edit <secret> --value < file`.
-3. Add `--exact` to keep the line break at the end of the value. The tool removes one line break without this option.
+3. The tool refuses an empty new value, for example if `<command>` fails. To empty a secret, add `--allow-empty`.
+4. Add `--exact` to keep the line break at the end of the value. The tool removes one line break without this option.
    This also applies to a Windows line break.
-4. Add `--if-revision <date>` to prevent an overwrite. Use the date that `vwsm secret list` shows.
+5. Add `--if-revision <date>` to prevent an overwrite. Use the date that `vwsm secret list` shows.
 
 The server refuses the change with error 409 if somebody changed the secret after that date.
 The tool only sends the parts that change. A new name does not change the value.
@@ -573,6 +611,9 @@ To change a value, the tool reads the secret first. The server records this as a
 The second command prints one JSON object. Each key is the ID of a secret.
 If the tool cannot read one of the secrets, it prints no values.
 
+On a terminal, `get` shows control characters as codes, for example `\u001b`, and prints a warning.
+Line breaks and tabs stay. A pipe or a file gets the exact value.
+
 For Ansible, use the [lookup plugin](https://github.com/j551n-ncloud/vaultwarden-sm-ansible).
 
 ### Run a command with secrets
@@ -582,6 +623,9 @@ For Ansible, use the [lookup plugin](https://github.com/j551n-ncloud/vaultwarden
 1. Use `--env NAME` for each secret that the command needs.
 2. Add `--project <project>` if the same name occurs in more than one project.
 
+On Linux and macOS, the command takes the place of `vwsm`. Thus no `vwsm` process keeps the access token.
+A signal to the job reaches the command directly, and the exit code is the exit code of the command.
+
 The command does not start if a secret is missing or if a name occurs more than once.
 
 CAUTION: `--all` is less safe than `--env`. It gives the command every secret that the machine account can read.
@@ -590,8 +634,23 @@ Some variables, for example `BASH_ENV`, can make a command run other code.
 The tool refuses the known names, but the list is not complete.
 This can mean that a person with write access can run commands in the job that uses `--all`.
 
-The tool also refuses these names with `--env`. Examples are `PATH`, `GIT_*`, `SSH_*`, `PYTHON*`, `NPM_CONFIG_*` and `*_PROXY`.
+The tool also refuses these names with `--env`. Upper and lower case do not matter.
 Give the secret a different name if the tool refuses it.
+
+| Kind | Examples |
+|---|---|
+| Shells and the C library | `PATH`, `HOME`, `BASH_ENV`, `FPATH`, `LD_*`, `DYLD_*`, `GCONV_PATH` |
+| Interpreters and packages | `PYTHON*`, `PERL*`, `RUBY*`, `NODE_*`, `NPM_CONFIG_*`, `YARN_*`, `PIP_*`, `UV_*`, `LUA_*` |
+| Java, .NET, PHP, R and others | `JAVA_HOME`, `CLASSPATH`, `DOTNET_*`, `PHPRC`, `R_PROFILE`, `ERL_*`, `JULIA_*` |
+| Compilers and build tools | `CC`, `LDFLAGS`, `MAKEFLAGS`, `GOPROXY`, `CARGO_*`, `CMAKE_*` |
+| Editors and other programs | `EDITOR`, `PAGER`, `VIMINIT`, `GIT_*`, `SSH_*`, `PSQLRC` |
+| Containers, clusters and clouds | `DOCKER_*`, `COMPOSE_*`, `KUBECONFIG`, `HELM_*`, `ANSIBLE_*`, `AWS_CONFIG_FILE` |
+| Certificates, proxies and configuration | `OPENSSL_*`, `SSL_CERT_*`, `CURL_CA_BUNDLE`, `XDG_*`, `KRB5_*`, `*_PROXY` |
+
+Some refused names are common names of credentials, for example `DOCKER_PASSWORD` and `NODE_AUTH_TOKEN`.
+Store such a value under a different name, and set the other name in the script of the job.
+
+The list is in [`src/names.rs`](src/names.rs).
 
 A secret that the tool cannot decrypt causes a warning.
 The command starts if the tool finds all the names from `--env`. It does not start with `--all`.
@@ -602,7 +661,7 @@ A process of the same user can read the environment of the agent, which contains
 
 ## Tests
 
-1. Run the tests that need no server: `cargo test`. They need `python3`.
+1. Run the tests that need no server: `cargo test`. They need `python3` and `openssl`.
 2. Set these environment variables for an empty test server:
 
    ```text
