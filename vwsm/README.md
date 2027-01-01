@@ -1,7 +1,9 @@
 # vwsm
 
-`vwsm` is a command line tool for the Secrets Manager API of [this Vaultwarden fork](https://github.com/j551n-ncloud/vaultwarden-sm/tree/secrets-manager).
-It encrypts and decrypts all names and values on your computer. The server only stores encrypted data.
+`vwsm` is a command line tool for the Secrets Manager API of [this unofficial Vaultwarden fork](https://github.com/j551n-ncloud/vaultwarden-sm/tree/secrets-manager).
+It encrypts and decrypts all names and values on your computer.
+The server stores names, values, notes and expiry dates only in encrypted form.
+It can read other data, for example IDs, permissions, dates and the event log.
 
 Status: proof of concept. Do not store real secrets with it.
 
@@ -18,7 +20,7 @@ Status: proof of concept. Do not store real secrets with it.
 
 ## Limits
 
-- The server supports SQLite only.
+- The Secrets Manager of the server operates only with SQLite. With MySQL, MariaDB or PostgreSQL, it is off.
 - The tool does not support accounts with V2 encryption.
 - Two-factor login supports an authenticator app and email codes. It does not support security keys, Duo or YubiKey.
 - The tool gives access only when it creates a machine account or a project. It never removes or changes access.
@@ -32,11 +34,34 @@ Status: proof of concept. Do not store real secrets with it.
 
 ## Setup
 
+Download a program, or build it. Then set the address of the server.
+
+### Download a program
+
+The [releases](https://github.com/j551n-ncloud/vaultwarden-sm-tools/releases) contain programs for Linux only:
+
+| File | Processor |
+|---|---|
+| `vwsm-linux-amd64` | Intel or AMD, 64-bit |
+| `vwsm-linux-arm64` | ARM, 64-bit |
+
+1. Download the file for your processor and the file `SHA256SUMS` from the same release.
+2. Check the download: `sha256sum -c SHA256SUMS --ignore-missing`.
+3. Make the file executable and give it the name `vwsm`, for example:
+   `install -m 0755 vwsm-linux-amd64 ~/.local/bin/vwsm`.
+4. Make sure that this folder is in your `PATH`.
+
+### Build the program
+
 1. Install Rust.
-2. Clone [vaultwarden-sm-tools](https://github.com/j551n-ncloud/vaultwarden-sm-tools) and open its folder `vwsm`.
-3. Run `cargo build --release`.
-4. Copy `target/release/vwsm` to a folder in your `PATH`.
-5. Set the address of the server: `export VWSM_SERVER=https://vault.example.com`.
+2. On Linux, install a C and C++ compiler, `cmake`, `make`, `perl` and `git`. The crypto library needs them.
+3. Clone [vaultwarden-sm-tools](https://github.com/j551n-ncloud/vaultwarden-sm-tools) and open its folder `vwsm`.
+4. Run `cargo build --release`.
+5. Copy `target/release/vwsm` to a folder in your `PATH`.
+
+### Set the server
+
+Set the address of the server: `export VWSM_SERVER=https://vault.example.com`.
 
 The server address must use `https`. The tool accepts `http` only for `localhost`, `127.0.0.1` and `[::1]`.
 
@@ -264,7 +289,8 @@ A value that was written without a date gets one when you write it again.
 
 ## Connected secrets
 
-A connected secret and its vault entry stay in sync.
+A connected secret and its vault entry stay in sync, with exceptions.
+See [Read a connected secret](#read-a-connected-secret) and [Change a connected secret](#change-a-connected-secret).
 An Owner or Admin connects them in the web vault, or with [`vwsm`](#connect-a-whole-collection).
 The vault entry is in the organization of the secret, or in the personal vault of an Owner or Admin.
 A connection to a personal entry only counts while that person is an Owner or Admin.
