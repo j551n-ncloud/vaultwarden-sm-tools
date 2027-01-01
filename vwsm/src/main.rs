@@ -19,7 +19,7 @@ use vwsm::{
         list_versions, restore_version,
     },
     collection::{self, Field},
-    names::{printable, select},
+    names::{printable, select, visible},
     state,
     token::AccessToken,
     value,
@@ -121,7 +121,8 @@ enum SecretCommand {
         id: Uuid,
         version: Uuid,
     },
-    /// Move a secret to the trash. Only an Owner or Admin can restore it
+    /// Move a secret to the trash. An Owner or Admin can restore it, and a member with write access to its project if it
+    /// is not connected
     Delete {
         id: Uuid,
     },
@@ -592,7 +593,7 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
                 } else {
                     "read"
                 };
-                out(&format!("{}  {}  {level}", entry.kind, entry.name));
+                out(&format!("{}  {}  {level}", entry.kind, visible(&entry.name)));
             }
         }
         AdminCommand::CreateSecret {

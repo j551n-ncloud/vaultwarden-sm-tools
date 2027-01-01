@@ -134,11 +134,15 @@ The commands fail with exit code 1 in these cases:
 |---|
 | The member or the group does not exist. |
 | Two groups have the name. |
+| Two members have the email. |
 | You use `--group` and the server has groups off. |
 | The server refuses the request. |
 
 Wrong arguments give exit code 2.
 If a second person changes the entries at the same time, the tool reads them again and tries one more time.
+It also reads the name again. The command stops if the name now means a different member or group.
+
+`list-access` shows characters that you cannot see as a code, for example `\u{200b}`. It shows `\` as `\\`.
 
 ### Use as a member
 
@@ -151,7 +155,7 @@ A member cannot give access. A member cannot connect secrets.
 | `vwsm admin orgs` | Nothing |
 | `vwsm admin list-projects <org>` | The command shows only projects with access |
 | `vwsm admin create-secret <org> <project> <name>` | Write access to the project |
-| `vwsm admin trash <org>` | The command shows only secrets that the member can restore |
+| `vwsm admin trash <org>` | Access to one project or more. The command shows only secrets that the member can restore |
 | `vwsm admin restore <org> <secret>` | Write access to the project of the secret |
 
 A connected secret is read-only for a member, also with write access.

@@ -2331,11 +2331,21 @@ fn person_access_is_given_listed_and_taken() {
     assert_eq!(listed(), format!("member  {member_email}  read\ngroup  Ops  write\n"));
     edit_secret(&member.client, member_org, &secret, None, Some("newer"), None).unwrap();
 
-    for who in [["--group", "Ops"], ["--member", member_email.as_str()]] {
-        // A second time there is nothing to take, which is fine
-        for _ in 0..2 {
-            assert_eq!(stdout(&run("remove-access", &who)), "");
-        }
+    // A member can't give access, also while the member sees the project and could write in it
+    let before = listed();
+    let output = vwsm_admin(&member_email, &["give-access", &org.id, &project, "--member", &member_email, "--write"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(listed(), before);
+
+    // A second time there is nothing to take, which is fine
+    for _ in 0..2 {
+        assert_eq!(stdout(&run("remove-access", &["--group", "Ops"])), "");
+    }
+    // Only the entry of the group is gone
+    assert_eq!(listed(), format!("member  {member_email}  read\n"));
+    assert!(get_secret(&member.client, member_org, &secret).is_ok());
+    for _ in 0..2 {
+        assert_eq!(stdout(&run("remove-access", &["--member", &member_email])), "");
     }
     assert_eq!(listed(), "");
     assert_status(get_secret(&member.client, member_org, &secret), "404");
@@ -2350,7 +2360,7 @@ fn person_access_is_given_listed_and_taken() {
     let again = json!({ "name": "Ops", "accessAll": false, "collections": [], "users": [] });
     admin.client.post(&format!("/api/organizations/{}/groups", org.id), &again).unwrap();
     assert_eq!(run("give-access", &["--group", "Ops"]).status.code(), Some(1));
-    // A member can't give access
+    // Nor without any access
     let output = vwsm_admin(&member_email, &["give-access", &org.id, &project, "--member", &member_email]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(listed(), "");

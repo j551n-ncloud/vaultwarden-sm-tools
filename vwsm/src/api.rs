@@ -716,11 +716,16 @@ impl UserSession {
     /// Gives a member or a group access to the project, or changes it. `None` takes it away. The other entries stay.
     pub fn set_access(&self, org: &Org, project: &str, grantee: Grantee, write: Option<bool>) -> Result<()> {
         self.check_in_org(org, "projects", project, "project")?;
-        let id = self.grantee_id(org, grantee)?;
         let path = format!("/api/projects/{project}/granted-policies");
-        let mut again = true;
+        let mut first: Option<String> = None;
         loop {
             let mut access = ProjectAccess::from_json(&self.client.get(&path)?)?;
+            // Also before the second try: the name may belong to another one by now, and the one which had it before
+            // must not get anything
+            let id = self.grantee_id(org, grantee)?;
+            if first.as_ref().is_some_and(|first| *first != id) {
+                bail!("The members or groups changed meanwhile, nothing was changed. Run the command again");
+            }
             let entries = match grantee {
                 Grantee::Member(_) => &mut access.members,
                 Grantee::Group(_) => &mut access.groups,
@@ -739,7 +744,7 @@ impl UserSession {
                 "lastKnownAccessVersion": access.version,
             });
             match self.client.put(&path, &body) {
-                Err(error) if again && is_conflict(&error) => again = false,
+                Err(error) if first.is_none() && is_conflict(&error) => first = Some(id),
                 result => return result.map(|_| ()),
             }
         }
@@ -748,31 +753,47 @@ impl UserSession {
     /// Who has access to the project: the members by email, then the groups by name.
     pub fn list_access(&self, org: &Org, project: &str) -> Result<Vec<AccessEntry>> {
         self.check_in_org(org, "projects", project, "project")?;
+        // The entries are read first and the names after them, so one can be removed in between. Then all is read again
+        for _ in 0..2 {
+            if let Some(entries) = self.access_entries(org, project)? {
+                return Ok(entries);
+            }
+        }
+        bail!("The members or groups changed while they were read. Run the command again")
+    }
+
+    /// `None` if there is an entry without a name.
+    fn access_entries(&self, org: &Org, project: &str) -> Result<Option<Vec<AccessEntry>>> {
         let access = ProjectAccess::from_json(&self.client.get(&format!("/api/projects/{project}/granted-policies"))?)?;
         let named = |kind: &'static str, entries: Vec<(String, bool)>, all: Vec<(String, String)>| {
-            let mut named: Vec<_> = entries
+            let mut named = entries
                 .into_iter()
                 .map(|(id, write)| {
-                    // The id if it was added after the names were read
-                    let name = all.iter().find(|(other, _)| *other == id).map_or(&id, |(_, name)| name);
-                    AccessEntry {
+                    let (_, name) = all.iter().find(|(other, _)| *other == id)?;
+                    Some(AccessEntry {
                         kind,
                         name: name.clone(),
                         write,
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Option<Vec<_>>>()?;
             named.sort_by(|a, b| a.name.cmp(&b.name));
-            named
+            Some(named)
         };
         let mut all = Vec::new();
         if !access.members.is_empty() {
-            all.extend(named("member", access.members, self.members(org)?));
+            let Some(members) = named("member", access.members, self.members(org)?) else {
+                return Ok(None);
+            };
+            all.extend(members);
         }
         if !access.groups.is_empty() {
-            all.extend(named("group", access.groups, self.groups(org)?));
+            let Some(groups) = named("group", access.groups, self.groups(org)?) else {
+                return Ok(None);
+            };
+            all.extend(groups);
         }
-        Ok(all)
+        Ok(Some(all))
     }
 
     pub fn create_token(
@@ -1844,10 +1865,11 @@ mod tests {
         let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
         let (client, server) = answers(vec![
             http("200 OK", "", &projects),
-            http("200 OK", "", &members),
             http("200 OK", "", &entries(&[("m2", false)], &[("g", true)], "v1")),
+            http("200 OK", "", &members),
             conflict.clone(),
             http("200 OK", "", &entries(&[("m1", false)], &[], "v2")),
+            http("200 OK", "", &members),
             http("200 OK", "", &entries(&[], &[], "v3")),
         ]);
         user(client).set_access(&org(), "p", Grantee::Member("Ben@Example.com"), Some(true)).unwrap();
@@ -1862,7 +1884,7 @@ mod tests {
             })
         );
         assert_eq!(
-            requests[5].1,
+            requests[6].1,
             json!({
                 "userGrantedPolicyRequests": [entry("m1", true)],
                 "groupGrantedPolicyRequests": [],
@@ -1874,10 +1896,11 @@ mod tests {
         let access = http("200 OK", "", &entries(&[], &[], "v1"));
         let (client, _server) = answers(vec![
             http("200 OK", "", &projects),
-            http("200 OK", "", &members),
             access.clone(),
+            http("200 OK", "", &members),
             conflict.clone(),
             access,
+            http("200 OK", "", &members),
             conflict,
         ]);
         let error = user(client).set_access(&org(), "p", Grantee::Member("ben@example.com"), Some(false)).unwrap_err();
@@ -1888,8 +1911,8 @@ mod tests {
     fn taking_away_what_is_not_there_changes_nothing() {
         let (client, server) = ok(&[
             json!({ "data": [{ "id": "p" }] }),
-            json!({ "data": [{ "id": "g", "name": "Ops" }] }),
             entries(&[], &[], "v1"),
+            json!({ "data": [{ "id": "g", "name": "Ops" }] }),
         ]);
         user(client).set_access(&org(), "p", Grantee::Group("Ops"), None).unwrap();
         assert_eq!(server.join().unwrap().len(), 3);
@@ -1906,6 +1929,61 @@ mod tests {
         let (client, _server) = ok(&[json!({ "data": [] })]);
         let error = user(client).grantee_id(&org(), Grantee::Member("a@example.com")).unwrap_err().to_string();
         assert!(error.starts_with("There is no member a@example.com"), "{error}");
+        // Emails are compared without case, so these two are one too many
+        let members =
+            json!({ "data": [{ "id": "1", "email": "Ben@example.com" }, { "id": "2", "email": "ben@example.com" }] });
+        let (client, _server) = ok(&[members]);
+        let error = user(client).grantee_id(&org(), Grantee::Member("ben@example.com")).unwrap_err().to_string();
+        assert!(error.starts_with("More than one member"), "{error}");
+    }
+
+    #[test]
+    fn a_name_which_is_another_one_after_a_conflict_gets_nothing() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let access = http("200 OK", "", &entries(&[], &[], "v1"));
+        let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
+        // Renamed, with or without a new group which has the name now
+        for (after, wanted) in [
+            (json!({ "data": [{ "id": "1", "name": "Contractors" }] }), "There is no group Ops"),
+            (
+                json!({ "data": [{ "id": "1", "name": "Contractors" }, { "id": "2", "name": "Ops" }] }),
+                "The members or groups changed",
+            ),
+        ] {
+            let (client, server) = answers(vec![
+                http("200 OK", "", &projects),
+                access.clone(),
+                http("200 OK", "", &json!({ "data": [{ "id": "1", "name": "Ops" }] })),
+                conflict.clone(),
+                access.clone(),
+                http("200 OK", "", &after),
+            ]);
+            let error =
+                user(client).set_access(&org(), "p", Grantee::Group("Ops"), Some(true)).unwrap_err().to_string();
+            assert!(error.starts_with(wanted), "{error}");
+            // No second change was sent
+            assert_eq!(server.join().unwrap().len(), 6);
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_name_is_read_again_and_never_listed_by_its_id() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let both = entries(&[("m1", false), ("gone", true)], &[], "v1");
+        let members = json!({ "data": [{ "id": "m1", "email": "a@example.com" }] });
+        let (client, _server) = ok(&[
+            projects.clone(),
+            both.clone(),
+            members.clone(),
+            entries(&[("m1", false)], &[], "v2"),
+            members.clone(),
+        ]);
+        let listed = user(client).list_access(&org(), "p").unwrap();
+        assert_eq!(listed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a@example.com"]);
+
+        let (client, _server) = ok(&[projects, both.clone(), members.clone(), both, members]);
+        let error = user(client).list_access(&org(), "p").unwrap_err().to_string();
+        assert!(error.starts_with("The members or groups changed"), "{error}");
     }
 
     #[test]

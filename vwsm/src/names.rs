@@ -12,26 +12,49 @@ use icu_properties::{
 
 use crate::api::{Secret, SecretList};
 
-/// Without control characters, and without the invisible ones which start a new line, change the direction or carry
-/// hidden text. They could fake or hide output for the person or AI agent who reads it, or make two names look the same.
-/// The web vault marks the same ones.
-pub fn printable(name: &str) -> String {
+/// Control characters, and the invisible ones which start a new line, change the direction or carry hidden text.
+fn is_hidden(c: char) -> bool {
     let category = CodePointMapData::<GeneralCategory>::new();
     let variation_selectors = CodePointSetData::new::<VariationSelector>();
-    let is_hidden = |c: char| {
-        matches!(
-            category.get(c),
-            GeneralCategory::Control
-                | GeneralCategory::Format
-                | GeneralCategory::LineSeparator
-                | GeneralCategory::ParagraphSeparator
-        ) || variation_selectors.contains(c)
-            // They look empty although they are letters or marks. The last range also has unassigned tag characters
-            || matches!(c,
-                '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}'
-                    | '\u{e0000}'..='\u{e007f}')
-    };
+    matches!(
+        category.get(c),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+    ) || variation_selectors.contains(c)
+        // They look empty although they are letters or marks. The last range also has unassigned tag characters
+        || matches!(c,
+            '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{3164}' | '\u{ffa0}'
+                | '\u{e0000}'..='\u{e007f}')
+}
+
+/// Without control characters, and without the invisible ones. They could fake or hide output for the person or AI
+/// agent who reads it, or make two names look the same. The web vault marks the same ones.
+pub fn printable(name: &str) -> String {
     name.chars().filter(|c| !is_hidden(*c)).collect()
+}
+
+/// For names which decide who gets access, where two of them must never look the same: what can't be seen is written
+/// out, like `\u{200b}`, instead of being left out. Also other spaces than the plain one, and one of those at an end.
+pub fn visible(name: &str) -> String {
+    let last = name.chars().count().saturating_sub(1);
+    name.chars()
+        .enumerate()
+        .map(|(i, c)| {
+            let odd_space = c.is_whitespace() && (c != ' ' || i == 0 || i == last);
+            if c == '\\' || odd_space || is_hidden(c) {
+                // A backslash as well, so that a name can't pass for the written out form of another one
+                if c == '\\' {
+                    "\\\\".to_owned()
+                } else {
+                    c.escape_unicode().to_string()
+                }
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere. Such a
@@ -213,6 +236,15 @@ pub fn select<'a>(list: &'a SecretList, names: Option<&[String]>) -> Result<Vec<
 mod tests {
     use super::*;
     use crate::api::Unreadable;
+
+    #[test]
+    fn names_which_decide_about_access_never_look_the_same() {
+        assert_eq!(visible("O\u{200b}ps"), "O\\u{200b}ps");
+        assert_eq!(visible(r"O\u{200b}ps"), r"O\\u{200b}ps");
+        assert_eq!(visible(" Ops Team "), r"\u{20}Ops Team\u{20}");
+        assert_eq!(visible("Ops\u{a0}Team\u{1b}"), r"Ops\u{a0}Team\u{1b}");
+        assert_eq!(visible("Zoë@example.com"), "Zoë@example.com");
+    }
 
     #[test]
     fn names_that_can_run_code_are_refused() {
