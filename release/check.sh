@@ -123,6 +123,9 @@ browser() {
       --test-concurrency=3 "${files[@]:(part - 1) * half:half}" &
   done
   wait
+  # The file which the ones above leave out
+  ORG_GROUPS_ENABLED=false PORT=8393 WORK=$logs/browser-no-groups check browser-tests-without-groups \
+    node "$tools/web-vault-tests/run.mjs" "$tools/web-vault-tests/without-groups.mjs"
 }
 
 # In a shell of its own, since the parts change the folder. A part can also fail before its first check.
