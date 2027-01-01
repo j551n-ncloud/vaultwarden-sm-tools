@@ -5,8 +5,8 @@ import assert from "node:assert/strict";
 import { signUp } from "./helpers.mjs";
 import { button, choose, dialog, eventually, field, main, menu, names, nestSelect, nestedUnder, open, save, vaultTests } from "./page.mjs";
 
-const alice = await signUp("Alice", { orgs: ["Dialog", "Access", "Read", "Write", "Lost"] });
-const [nesting, giving, reading, writing, losing] = alice.orgs;
+const alice = await signUp("Alice", { orgs: ["Dialog", "Access", "Read", "Write", "Lost", "Some", "Less", "Vault"] });
+const [nesting, giving, reading, writing, losing, some, less, elsewhere] = alice.orgs;
 const adminTest = vaultTests(alice);
 
 const editProject = async (page, name) => {
@@ -191,6 +191,23 @@ async function aboutToLose(name, project) {
 const loser = await aboutToLose("Ben", "web");
 const viewer = await aboutToLose("Cara", "api");
 
+/** A member of `org` with this access to each new project, which has one secret named like it in capitals. */
+async function memberOf(org, name, levels) {
+  const member = await org.addMember(name);
+  const projects = {};
+  for (const [project, level] of Object.entries(levels)) {
+    projects[project] = await org.createProject(project);
+    await org.createSecret(projects[project], project.toUpperCase(), `the value of ${project}`);
+    await org.giveAccess(projects[project], { member: member.id }, level);
+  }
+  return { ...member, projects };
+}
+
+const partly = await memberOf(some, "Ben", { web: "read", api: "read" });
+const demoted = await memberOf(less, "Ben", { web: "write" });
+const outside = await memberOf(elsewhere, "Ben", { web: "read" });
+await outside.account.createEntry("My own login", { password: "x" });
+
 /** The dialog of a secret which can't be changed. */
 async function view(page, name) {
   await button(main(page), name).click();
@@ -303,4 +320,71 @@ vaultTests(viewer.account)("a dialog which shows a value closes when the access 
   await viewer.take();
   await ledOut(page);
   await opened.waitFor({ state: "detached" });
+});
+
+/** Every text and field of the page, also of what is over it. */
+const everything = (page) =>
+  page.evaluate(() => [document.body.innerText, ...[...document.querySelectorAll("input, textarea")].map(({ value }) => value)].join("\n"));
+
+vaultTests(partly.account)("a dialog closes when the access to its project is lost, though not to all", {}, async (page) => {
+  await open(page, some, "secrets");
+  await eventually(() => names(page), ["API", "WEB"]);
+  const opened = await view(page, "WEB");
+  await eventually(() => field(opened, "Value").inputValue(), "the value of web");
+  await some.takeAccess(partly.projects.web, { member: partly.id });
+  await opened.waitFor({ state: "detached" });
+  await eventually(() => names(page), ["API"]);
+  assert.ok(!(await everything(page)).includes("the value of web"));
+});
+
+vaultTests(demoted.account)("an edit dialog has nothing left to change when write becomes read", {}, async (page) => {
+  const sent = [];
+  const record = (request) => request.method() === "GET" || !request.url().includes("/api/secrets/") || sent.push(request.url());
+  page.on("request", record);
+  await open(page, less, "secrets");
+  await eventually(() => names(page), ["WEB"]);
+  await button(main(page), "WEB").click();
+  await eventually(() => field(dialog(page, "Edit secret"), "Value").inputValue(), "the value of web");
+  await less.giveAccess(demoted.projects.web, { member: demoted.id });
+
+  // Whatever its title is then, there is one dialog of the secret
+  const opened = page.getByRole("dialog");
+  await eventually(() => button(opened, "Save").count(), 0);
+  await eventually(() => field(opened, "Name").isEditable(), false);
+  for (const label of ["Value", "Notes"]) assert.equal(await field(opened, label).isEditable(), false, label);
+  for (const name of ["Choose from the vault", "Disconnect", "Delete", "Restore"]) assert.equal(await button(opened, name).count(), 0, name);
+  assert.equal(await field(opened, "Value").inputValue(), "the value of web");
+  await close(opened);
+  page.off("request", record);
+  assert.deepEqual(sent, []);
+});
+
+vaultTests(outside.account)("a dialog of the password manager stays when the access to the Secrets Manager is lost", {}, async (page) => {
+  // The Secrets Manager was open in this window before
+  await open(page, elsewhere, "secrets");
+  await eventually(() => names(page), ["WEB"]);
+  await page.evaluate(() => (location.hash = "#/vault"));
+  // A new account is asked about the browser extension first
+  const later = page.getByText("Add it later");
+  const entry = page.getByRole("button", { name: "My own login" }).first();
+  await later.or(entry).first().waitFor();
+  if (await later.isVisible()) {
+    await later.click();
+    await page.getByText("Skip to web app").click();
+  }
+  // And then welcomed with a tour, over the vault
+  const welcome = page.getByRole("dialog").filter({ hasText: "Welcome to Bitwarden" });
+  await welcome.getByRole("button", { name: "Skip" }).click();
+  await welcome.waitFor({ state: "detached" });
+  await entry.click();
+  const opened = page.getByRole("dialog");
+  await opened.getByText("My own login").first().waitFor();
+
+  const synced = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/sync", { timeout: 20_000 });
+  await elsewhere.takeAccess(outside.projects.web, { member: outside.id });
+  await synced;
+  // Closing would come after the sync
+  await page.waitForTimeout(2_500);
+  await opened.getByText("My own login").first().waitFor();
+  assert.equal(await opened.count(), 1);
 });
