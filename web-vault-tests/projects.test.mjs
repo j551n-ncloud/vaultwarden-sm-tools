@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { signUp } from "./helpers.mjs";
-import { button, clipboard, dialog, eventually, field, main, menu, names, open, rows, save, select, vaultTests } from "./page.mjs";
+import { button, choose, clipboard, dialog, eventually, field, main, menu, names, nestSelect, nestedUnder, open, rows, save, select, vaultTests } from "./page.mjs";
 
 const alice = await signUp("Alice", { orgs: ["Projects", "Delete"] });
 const [org, deleting] = alice.orgs;
@@ -27,18 +27,20 @@ const nested = async (page) => {
   return { all, groups };
 };
 
-async function create(page, name) {
+/** A `name` with "/" puts it inside by itself, `parent` picks the project in the select instead. */
+async function create(page, name, parent) {
   await button(main(page), "New project").first().click();
   const created = dialog(page, "New project");
-  await field(created, "Project name").fill(name);
+  if (parent) await choose(page, nestSelect(created), parent);
+  await field(created, "Name").fill(name);
   await save(created);
 }
 
 async function rename(page, name, to) {
   await menu(page, main(page), name, "Edit project");
   const opened = dialog(page, "Edit project");
-  assert.equal(await field(opened, "Project name").inputValue(), name);
-  await field(opened, "Project name").fill(to);
+  assert.equal(await field(opened, "Name").inputValue(), name);
+  await field(opened, "Name").fill(to);
   await save(opened);
 }
 
@@ -49,11 +51,19 @@ vaultTest("create, nest and rename projects", {}, async (page) => {
   // Without a project "web" it isn't inside of anything
   await eventually(() => nested(page), { all: ["Größe 🔑", "web/shop"], groups: {} });
   await create(page, "web");
-  await create(page, "web/shop/db");
+  await create(page, "db", "web/shop");
   await eventually(() => nested(page), { all: ["Größe 🔑", "web", "shop", "db"], groups: { web: ["shop", "db"], shop: ["db"] } });
   // The list has the full names
   await eventually(() => names(page), ["Größe 🔑", "web", "web/shop", "web/shop/db"]);
   assert.deepEqual(await org.projects(), ["Größe 🔑", "web", "web/shop", "web/shop/db"]);
+
+  // The dialog shows the two parts of a name, however it was made
+  await menu(page, main(page), "web/shop", "Edit project");
+  const opened = dialog(page, "Edit project");
+  await eventually(() => field(opened, "Name").inputValue(), "shop");
+  assert.equal(await nestedUnder(opened), "web");
+  await button(opened, "Cancel").click();
+  await opened.waitFor({ state: "detached" });
 
   const id = await org.projectId("web");
   await rename(page, "web", "www");

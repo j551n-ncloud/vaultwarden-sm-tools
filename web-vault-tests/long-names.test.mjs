@@ -61,7 +61,7 @@ test("1000 characters are more than the server takes, and what was typed stays",
   const page = await windowOf(context, nora, DESKTOP);
   for (const [path, add, title, label, more] of [
     ["secrets", "New secret", "New secret", "Name", "Value"],
-    ["projects", "New project", "New project", "Project name"],
+    ["projects", "New project", "New project", "Name"],
     ["machine-accounts", "Add machine account", "Add machine account", "Machine account name"],
   ]) {
     await open(page, org, path);

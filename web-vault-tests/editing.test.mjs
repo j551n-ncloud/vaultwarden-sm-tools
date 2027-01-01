@@ -107,8 +107,8 @@ vaultTest("a secret asks before it discards changes", {}, async (page) => {
 vaultTest("a project asks before it discards changes", {}, async (page) => {
   await discard.createProject("KEEP_PROJECT");
   await open(page, discard, "projects");
-  const kept = (opened) => field(opened, "Project name").inputValue();
-  const change = (opened) => field(opened, "Project name").fill("changed");
+  const kept = (opened) => field(opened, "Name").inputValue();
+  const change = (opened) => field(opened, "Name").fill("changed");
   await checkDiscarding(page, "Edit project", () => menu(page, main(page), "KEEP_PROJECT", "Edit project"), change, kept);
   await checkDiscarding(page, "New project", () => button(main(page), "New project").click(), change, kept);
   assert.ok((await discard.projects()).includes("KEEP_PROJECT"));

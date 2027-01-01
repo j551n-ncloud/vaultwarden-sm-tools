@@ -136,6 +136,13 @@ export async function choose(page, combobox, option) {
   await page.getByRole("option", { name: option, exact: true }).click();
 }
 
+/** The select of the project dialog which puts a project inside another. */
+export const nestSelect = (opened) => field(opened, "Nest project under");
+
+/** What that select shows as picked. */
+export const nestedUnder = async (opened) =>
+  (await opened.locator("bit-form-field").filter({ hasText: "Nest project under" }).locator(".ng-value").innerText()).replaceAll(/[\s\ue000-\uf8ff]+$|^[\s\ue000-\uf8ff]+/g, "");
+
 /** Ticks values in the picker, which shows checkboxes for a new secret. */
 export async function tick(picker, ...labels) {
   for (const label of labels) await picker.getByRole("checkbox", { name: label, exact: true }).check();
