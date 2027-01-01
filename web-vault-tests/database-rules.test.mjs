@@ -3,11 +3,13 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { signUp } from "./helpers.mjs";
-import { status } from "./race.mjs";
+import { encrypt, signUp } from "./helpers.mjs";
+import { asMachine, status } from "./race.mjs";
 
 const alice = await signUp("Alice", { orgs: [] });
 const upper = (id) => id.toUpperCase();
+// MariaDB too. There the history of an entry is a TEXT of at most 65 535 bytes.
+const isMysql = (process.env.DATABASE_URL ?? "").startsWith("mysql:");
 
 /** 200 with no item done, or the refusal. A server error or a change fails. */
 async function nothing(what, request) {
@@ -139,4 +141,53 @@ test("two changes within one second: the second with the old revision gets 409",
     await org.setAccess(project, { members: { [ben.id]: "read" } }, version);
     assert.equal(await status(org.setAccess(project, { members: { [ben.id]: "write" } }, version), 409), 409, `round ${i}`);
   }
+});
+
+/** A secret connected to the password of an entry, and what a machine does to change both. */
+async function connectedEntry(password, { history = [], bare = false } = {}) {
+  const org = await alice.createOrg("History");
+  const project = await org.createProject("web");
+  const id = await org.createSecret(project, "KEY", "start");
+  const entry = await alice.createEntry("Database", { org, password: bare ? "short" : password, history });
+  if (bare) {
+    // Without the other fields of a login, which the server would store as `null` next to the password
+    const { organizationId, revisionDate } = await alice.get(entry.path());
+    const cipher = { ...entry.seal({ name: "Database" }), login: { password: encrypt(entry.key, password) } };
+    await alice.put(entry.path(), { ...cipher, organizationId, lastKnownRevisionDate: revisionDate });
+  }
+  const { revisionDate } = await alice.get(entry.path());
+  // Not `org.connect`: the value of a secret can't be as long as these passwords
+  const link = { cipherId: entry.id, field: "password", fieldName: null, cipherRevisionDate: revisionDate };
+  await org.editSecret(id, { value: "start", raw: { link } });
+  const machine = await org.createMachine("ci", { [project]: "write" }, true);
+  const session = await asMachine(await org.createToken(machine, "ci"));
+  const raw = { vaultPassword: { password: encrypt(entry.key, "new"), lastKnownRevisionDate: revisionDate } };
+  const change = () => org.as(session).editSecret(id, { value: "new", raw });
+  const read = async () => {
+    const { password, history } = await entry.read();
+    return [password, ...history.map((old) => old.password)];
+  };
+  return { org, id, change, read };
+}
+
+test("a history which would not fit on MySQL loses its oldest entries", async () => {
+  const [password, newer, oldest] = ["a", "b", "c"].map((letter) => letter.repeat(18_000));
+  const date = new Date().toISOString();
+  const { change, read } = await connectedEntry(password, { history: [{ password: newer, date }, { password: oldest, date }] });
+  assert.equal((await change()).vaultEntryChanged, true);
+  assert.deepEqual(await read(), isMysql ? ["new", password, newer] : ["new", password, newer, oldest]);
+});
+
+test("an old password which alone would not fit into the history on MySQL: 400, and nothing changes", async () => {
+  // Encrypted it still fits into the data of the entry, and no longer into the history with its date
+  const password = "a".repeat(49_060);
+  const { org, id, change, read } = await connectedEntry(password, { bare: true });
+  if (!isMysql) {
+    assert.equal((await change()).vaultEntryChanged, true);
+    assert.deepEqual(await read(), ["new", password]);
+    return;
+  }
+  await assert.rejects(change(), (error) => error.status === 400 && /does not fit into the history/.test(error.message));
+  assert.deepEqual(await read(), [password]);
+  assert.equal((await org.secret(id)).value, "start");
 });

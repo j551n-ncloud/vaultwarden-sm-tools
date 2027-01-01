@@ -26,15 +26,20 @@ const MIGRATIONS = [
   ["20261231120000", "2026-12-31-120000_add_secrets_manager"],
 ];
 const TABLES = [
-  "sm_access_policies", "sm_access_tokens", "sm_group_access_policies", "sm_organizations", "sm_projects",
-  "sm_secret_links", "sm_secret_versions", "sm_secrets", "sm_service_accounts", "sm_user_access_policies",
+  "sm_access_policies", "sm_access_tokens", "sm_group_access_policies", "sm_organizations", "sm_personal_links",
+  "sm_projects", "sm_secret_links", "sm_secret_versions", "sm_secrets", "sm_service_accounts", "sm_user_access_policies",
 ];
-// Each column of ours which names another row. Not the entry of a connection: such a row may stay when the official
-// version deletes the entry, and then gives nothing.
+// Each column of ours which names another row. Without foreign keys to official tables, a row may stay after an official
+// delete until our cleanup or the next start. Not who switched or edited: that name stays after the member is gone.
 const PARENTS = [
   ...["sm_organizations", "sm_projects", "sm_secrets", "sm_service_accounts"].map((table) => [table, "org_uuid", "organizations"]),
   ["sm_secrets", "project_uuid", "sm_projects"],
   ["sm_secret_links", "secret_uuid", "sm_secrets"],
+  ["sm_secret_links", "cipher_uuid", "ciphers"],
+  ["sm_secret_links", "owner_member_uuid", "users_organizations"],
+  ["sm_personal_links", "secret_uuid", "sm_secrets"],
+  ["sm_personal_links", "cipher_uuid", "ciphers"],
+  ["sm_personal_links", "member_uuid", "users_organizations"],
   ["sm_secret_versions", "secret_uuid", "sm_secrets"],
   ["sm_access_tokens", "service_account_uuid", "sm_service_accounts"],
   ["sm_access_policies", "service_account_uuid", "sm_service_accounts"],
@@ -46,6 +51,8 @@ const PARENTS = [
 ];
 // What the server logs for a request which it refuses as not there
 const REFUSED = [/\[ERROR\] Resource not found\.\. /, /\[ERROR\] Invalid access token\. Unknown client_id\./];
+// What the server logs for a write which waited too long for a lock
+const BUSY = [/The database is busy\. Try again\./, /Lock wait timeout exceeded|canceling statement due to lock timeout|The time to wait for locks is over/];
 const extra = ["secret_uuid", "project_uuid", "service_account_uuid"];
 const network = `vw-databases-${process.pid}-${randomUUID().slice(0, 8)}`;
 const folder = mkdtempSync(join(tmpdir(), network));
@@ -139,8 +146,9 @@ function database(image, port) {
 
   const url = (db) => `${pg ? "postgresql://postgres" : "mysql://root"}:test@${name}/${db}`;
 
-  /** `refused` allows the errors of refused requests in the log, `panicsOnly` all errors but a panic. */
-  async function vault(db, image, use, { refused = false, panicsOnly = false } = {}) {
+  /** `refused` and `busy` allow the errors of such requests in the log, `panicsOnly` all errors but a panic. */
+  async function vault(db, image, use, { refused = false, busy = false, panicsOnly = false } = {}) {
+    const allowed = [...(refused ? REFUSED : []), ...(busy ? BUSY : [])];
     const container = `${name}-vault`;
     const server = `http://127.0.0.1:${port}`;
     const data = join(folder, `${engine}-${db}`);
@@ -165,7 +173,7 @@ function database(image, port) {
       docker("rm", container);
       containers.delete(container);
       const bad = panicsOnly ? /panicked|\[PANIC\]/i : /panicked|\[ERROR\]|\[PANIC\]|^Error:/i;
-      const errors = (stdout + "\n" + stderr).split("\n").filter((line) => bad.test(line) && !(refused && REFUSED.some((known) => known.test(line))));
+      const errors = (stdout + "\n" + stderr).split("\n").filter((line) => bad.test(line) && !allowed.some((known) => known.test(line)));
       if (errors.length) {
         const message = `${image}: ${errors.slice(0, 5).join("\n")}`;
         if (!failure) assert.fail(message);
@@ -264,7 +272,32 @@ function database(image, port) {
   /** Another default than the one the official tables were made with. Only MySQL and MariaDB. */
   const otherCollation = (db) => sql("mysql", `ALTER DATABASE ${db} CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci`);
 
-  return { engine, pg, url, start, vault, rows, create, undo, parents, ownReferences, numberOf, otherCollation };
+  /** Runs `use` while another session holds the lock on the row of the switch of that organization. */
+  async function locked(db, orgId, use) {
+    const select = `SELECT org_uuid FROM sm_organizations WHERE org_uuid = '${orgId}' FOR UPDATE`;
+    const query = `BEGIN; ${select}; SELECT ${pg ? "pg_sleep" : "SLEEP"}(15); COMMIT;`;
+    let ended = false;
+    const holder = execute("docker", ["exec", ...client, db, pg ? "-c" : "-e", query]).finally(() => (ended = true));
+    holder.catch(() => {});
+    const held = () => {
+      try {
+        sql(db, `${select} NOWAIT`);
+        return false;
+      } catch (error) {
+        if (!/could not obtain lock|NOWAIT|Lock wait timeout/i.test(error.message)) throw error;
+        return true;
+      }
+    };
+    for (let i = 0; !held(); i++) {
+      assert.ok(i < 50 && !ended, "The row was never locked");
+      await sleep(100);
+    }
+    await use();
+    assert.ok(!ended, "The lock was gone before the end of the test");
+    await holder;
+  }
+
+  return { engine, pg, url, start, vault, locked, rows, create, undo, parents, ownReferences, numberOf, otherCollation };
 }
 
 function unchanged(before, after) {
@@ -697,6 +730,39 @@ async function otherCollation(db, client) {
   db.rows(name, true, { used: true });
 }
 
+/** The row of the switch stays when it is off, and a write which waits too long for it gets 503. */
+async function switchRow(db, client) {
+  const name = "locked";
+  db.create(name);
+  await db.vault(name, ours, async () => {
+    const account = await client.signUp("Anna", { orgs: ["Homelab"], secretsManager: false });
+    const [org] = account.orgs;
+    const rows = (where = "1 = 1") => db.numberOf(name, "sm_organizations", `org_uuid = '${org.id}' AND ${where}`);
+    const [{ id: ownerId }] = (await account.get(`api/organizations/${org.id}/users`)).data;
+    const by = `changed_by_member_uuid = '${ownerId}' AND changed_at IS NOT NULL`;
+    assert.equal(rows(), 0, "a new organization has no row");
+    for (const [enabled, where] of [[true, "enabled"], [false, "NOT enabled"], [true, "enabled"]]) {
+      await org.switchSecretsManager(enabled);
+      assert.equal(rows(), 1);
+      assert.equal(rows(`${where} AND ${by}`), 1, `after switching to ${enabled}`);
+    }
+
+    await org.createProject("before");
+    await db.locked(name, org.id, async () => {
+      const start = Date.now();
+      await assert.rejects(org.createProject("meanwhile"), (error) => {
+        assert.equal(error.status, 503, error.message);
+        assert.match(error.message, /The database is busy\. Try again\./);
+        return true;
+      });
+      assert.ok(Date.now() - start < 10_000, `answered after ${Date.now() - start} ms`);
+    });
+    assert.deepEqual(await org.projects(), ["before"]);
+    await org.createProject("after");
+    assert.deepEqual(await org.projects(), ["after", "before"]);
+  }, { busy: true });
+}
+
 /** Runs a command with its output in a file, which a failure quotes. */
 async function logged(file, command, args, options) {
   const output = openSync(file, "w");
@@ -771,6 +837,7 @@ test("Databases", { concurrency: true }, async (t) => {
         cwd: join(tools, "vwsm"), env: { VWSM_TEST_SERVER: `http://127.0.0.1:${port}` },
       }), { panicsOnly: true });
     });
+    await kept(t, "The row of the switch, and a row which stays locked", () => switchRow(db, client));
     if (!db.pg) await kept(t, "Another default collation than the official tables have", () => otherCollation(db, client));
   })));
 });

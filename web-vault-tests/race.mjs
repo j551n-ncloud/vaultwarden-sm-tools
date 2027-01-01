@@ -21,6 +21,12 @@ export function raced(outcomes, ...expected) {
 
 export const count = (outcomes, outcome) => (outcomes[outcome] = (outcomes[outcome] ?? 0) + 1);
 
+/** A 503 of a write has to be the one for a busy database. */
+export function busy(error) {
+  assert.match(error.message, /The database is busy\. Try again\./);
+  return 503;
+}
+
 /** 200, or the status of the refusal. Anything but the expected ones fails. */
 export async function status(promise, ...refusals) {
   try {
@@ -28,7 +34,7 @@ export async function status(promise, ...refusals) {
     return 200;
   } catch (error) {
     if (!refusals.includes(error.status)) throw error;
-    return error.status;
+    return error.status === 503 ? busy(error) : error.status;
   }
 }
 

@@ -27,6 +27,14 @@ async function machineFor(org, project, name = "ci") {
 /** What a machine sends to change the entry too: the new value, encrypted with the key of the entry. */
 const vaultPassword = (entry, value, revisionDate) => ({ password: encrypt(entry.key, value), lastKnownRevisionDate: revisionDate });
 
+/** The answer to a write of a machine, or `null` for the 409 of an entry which was saved meanwhile. */
+const unlessSaved = (write) =>
+  write.catch((error) => {
+    if (error.status !== 409) throw error;
+    assert.match(error.message, /The vault entry was changed in the meantime/);
+    return null;
+  });
+
 const revisionOf = async (entry) => (await alice.get(entry.path())).revisionDate;
 
 test("a machine writes while the Owner switches the organization off: nothing changes once off was answered", async (context) => {
@@ -107,16 +115,21 @@ test("a machine changes secret and entry while a person saves the entry: the cha
     const [saved, answer] = await Promise.all([
       soon(() => status(alice.put(entry.path(), cipher), 400, 409, 503)),
       soon(() =>
-        machine.org.editSecret(id, { value: `machine-${i}`, raw: { vaultPassword: vaultPassword(entry, `machine-${i}`, revisionDate) } }),
+        unlessSaved(
+          machine.org.editSecret(id, { value: `machine-${i}`, raw: { vaultPassword: vaultPassword(entry, `machine-${i}`, revisionDate) } }),
+        ),
       ),
     ]);
     const { username, password } = await entry.read();
-    const round = `round ${i}, person ${saved}, machine changed the entry ${answer.vaultEntryChanged}`;
+    const changed = answer ? answer.vaultEntryChanged : "409";
+    const round = `round ${i}, person ${saved}, machine changed the entry ${changed}`;
+    // 409 only because the person saved, and then nothing of the machine is saved
+    if (!answer) assert.equal(saved, 200, round);
     if (saved === 200) assert.deepEqual([username, password], [`person-${i}`, `person-${i}`], round);
     // Refused as out of date, which leaves what the machine wrote
     else assert.deepEqual([username === `person-${i}`, password], [false, `machine-${i}`], round);
-    assert.equal((await org.secret(id)).value, `machine-${i}`, round);
-    count(outcomes, `machine changed ${answer.vaultEntryChanged}`);
+    assert.equal((await org.secret(id)).value, answer ? `machine-${i}` : `start-${i}`, round);
+    count(outcomes, `machine changed ${changed}`);
   }
   context.diagnostic(JSON.stringify(outcomes));
   raced(outcomes, "machine changed true", "machine changed false");
@@ -160,7 +173,9 @@ test("a secret is written while its connected entry is deleted: the delete succe
     const link = { cipherId: entry.id, field: "password", fieldName: null, cipherRevisionDate: revisionDate };
     const write = () =>
       who === "machine"
-        ? machine.org.editSecret(id, { value: `w-${i}`, raw: { vaultPassword: vaultPassword(entry, `w-${i}`, revisionDate) } })
+        ? unlessSaved(
+            machine.org.editSecret(id, { value: `w-${i}`, raw: { vaultPassword: vaultPassword(entry, `w-${i}`, revisionDate) } }),
+          )
         : org.editSecret(id, { value: `w-${i}`, raw: { link } });
     let answer;
     const [written] = await Promise.all([
@@ -171,8 +186,12 @@ test("a secret is written while its connected entry is deleted: the delete succe
     await assert.rejects(alice.get(entry.path()), (error) => error.status < 500, round);
     assert.equal(await org.link(id), null, round);
     if (who === "machine") assert.equal(written, 200, round);
-    if (written === 200) assert.equal((await org.secret(id)).value, `w-${i}`, round);
-    count(outcomes, who === "machine" ? `machine changed the entry ${answer.vaultEntryChanged}` : `person ${written}`);
+    // `null` is the 409 for an entry which went between the read and the write, and then nothing is saved
+    const saved = written === 200 && !(who === "machine" && !answer);
+    const value = (await org.secret(id)).value;
+    if (saved) assert.equal(value, `w-${i}`, round);
+    else assert.notEqual(value, `w-${i}`, round);
+    count(outcomes, who === "machine" ? `machine changed the entry ${answer ? answer.vaultEntryChanged : "409"}` : `person ${written}`);
   }
   context.diagnostic(JSON.stringify(outcomes));
   raced(outcomes, "machine changed the entry true", "machine changed the entry false", "person 200", "person 404");

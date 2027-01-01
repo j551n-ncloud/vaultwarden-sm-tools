@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { signUp } from "./helpers.mjs";
-import { asMachine, count, raced, soon, status } from "./race.mjs";
+import { asMachine, busy, count, raced, soon, status } from "./race.mjs";
 
 const alice = await signUp("Alice", { orgs: [] });
 
@@ -77,7 +77,7 @@ test("many writes in one and in two organizations, and bulk deletes over both: a
             return 200;
           } catch (error) {
             if (error.status !== 503) throw error;
-            return 503;
+            return busy(error);
           }
         }, 50);
       }),

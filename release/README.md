@@ -133,6 +133,8 @@ The script removes all other files with the name `Dockerfile` from the folder. S
 `PLAYWRIGHT_CORE` and Rust. It uses the ports 8361 to 8364 of your computer. On each database, it does these tests:
 
 - It changes from the official image to our image and back, without and with data of the Secrets Manager.
+- It examines the row of the switch of an organization.
+- It locks this row and makes sure that a write gets the status 503.
 - It runs the end-to-end tests of `vwsm`.
 - It runs the browser tests, one database after the other. This takes a long time.
 - With MySQL and MariaDB, it changes the default collation of the database before our image starts.
