@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 for (const name of ["PRODUCTION", "IMAGE", "VWSM"]) {
   if (!process.env[name]) throw new Error(`Set ${name}, see README.md`);
 }
-const { PRODUCTION: production, IMAGE: ours, VWSM: program, PORT: port = "8389", PLATFORM: platform = "linux/amd64" } = process.env;
+const { PRODUCTION: production, IMAGE: ours, VWSM: program, PORT: port = "8389" } = process.env;
 const server = `http://127.0.0.1:${port}`;
 process.env.SM_SERVER = server;
 const { signUp } = await import("../web-vault-tests/helpers.mjs");
@@ -37,6 +37,9 @@ for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => {
   process.exit(1);
 });
 
+// Each image has its own platform: the image in production can differ from the one just built
+const platformOf = (image) => docker("image", "inspect", "--format", "{{.Os}}/{{.Architecture}}", image).trim();
+
 async function start(image) {
   const settings = {
     DOMAIN: server, SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
@@ -44,7 +47,7 @@ async function start(image) {
   };
   const env = Object.entries(settings).flatMap(([name, value]) => ["-e", `${name}=${value}`]);
   const user = `${process.getuid()}:${process.getgid()}`;
-  docker("run", "-d", "--name", container, "--platform", platform, "--user", user, "-p", `127.0.0.1:${port}:80`, "-v", `${data}:/data`, ...env, image);
+  docker("run", "-d", "--name", container, "--platform", platformOf(image), "--user", user, "-p", `127.0.0.1:${port}:80`, "-v", `${data}:/data`, ...env, image);
   for (let i = 0; ; i++) {
     if (await fetch(`${server}/alive`).then(({ ok }) => ok, () => false)) return;
     assert.ok(i < 600, `${image} doesn't start:\n${docker("logs", container)}`);
