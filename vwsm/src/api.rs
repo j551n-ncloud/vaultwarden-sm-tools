@@ -281,6 +281,27 @@ fn choose_provider(providers: &[Value]) -> Result<&'static str> {
     bail!("These two-factor methods are not supported yet: {}", names.join(", "))
 }
 
+/// An answer of the server which is no success, with the status as data: what is done about it must not depend on the
+/// wording.
+#[derive(Debug)]
+struct Refused {
+    path: String,
+    status: StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {} {}", self.path, self.status.as_u16(), self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+fn is_conflict(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<Refused>().is_some_and(|refused| refused.status == StatusCode::CONFLICT)
+}
+
 fn parse(path: &str, mut response: ureq::http::Response<ureq::Body>) -> Result<Value> {
     let status = response.status();
     // All entries of a large vault are more than the 10 MB of `read_to_string`
@@ -296,7 +317,12 @@ fn parse(path: &str, mut response: ureq::http::Response<ureq::Body>) -> Result<V
     }
     let json: Value = json.unwrap_or(Value::Null);
     let message = json["message"].as_str().or(json["ErrorModel"]["Message"].as_str()).unwrap_or("no message");
-    bail!("{path}: {} {message}", status.as_u16())
+    Err(Refused {
+        path: path.to_owned(),
+        status,
+        message: message.to_owned(),
+    }
+    .into())
 }
 
 /// The address without the slash at the end, and whether it is this computer. Anything else has to use https, since the
@@ -605,13 +631,19 @@ impl UserSession {
         Ok(taken)
     }
 
-    /// The machine accounts which have access to `parent` but not to `project`, by name.
-    pub fn accounts_without(&self, org: &Org, project: &str, parent: &str) -> Result<Vec<String>> {
-        let mut without = Vec::new();
+    /// The machine accounts which have access to `parent` but not to `project`, by name, and those which could not be
+    /// checked, with the reason. One of these doesn't keep the others from being checked.
+    pub fn accounts_without(&self, org: &Org, project: &str, parent: &str) -> Result<Without> {
+        let mut without = Without::default();
         for (id, account) in self.accounts(org)? {
-            let access = policies(&self.client.get(&format!("/api/service-accounts/{id}/granted-policies"))?)?;
-            if access.iter().any(|(id, _)| id == parent) && !access.iter().any(|(id, _)| id == project) {
-                without.push(account);
+            let path = format!("/api/service-accounts/{id}/granted-policies");
+            match self.client.get(&path).and_then(|access| policies(&access)) {
+                Ok(access) => {
+                    if access.iter().any(|(id, _)| id == parent) && !access.iter().any(|(id, _)| id == project) {
+                        without.missing.push(account);
+                    }
+                }
+                Err(error) => without.unchecked.push((account, error)),
             }
         }
         Ok(without)
@@ -641,7 +673,7 @@ impl UserSession {
                 "lastKnownAccessVersion": text(&answer, "accessVersion")?,
             });
             match self.client.put(&path, &body) {
-                Err(error) if again && error.to_string().starts_with(&format!("{path}: 409 ")) => again = false,
+                Err(error) if again && is_conflict(&error) => again = false,
                 result => return result.map(|_| true),
             }
         }
@@ -780,6 +812,13 @@ fn policies(access: &Value) -> Result<Vec<(String, bool)>> {
 pub struct TakenOver {
     pub given: Vec<String>,
     pub failed: Vec<(String, anyhow::Error)>,
+    pub unchecked: Vec<(String, anyhow::Error)>,
+}
+
+/// The machine accounts of a parent which a project doesn't have, and those which could not be checked.
+#[derive(Default)]
+pub struct Without {
+    pub missing: Vec<String>,
     pub unchecked: Vec<(String, anyhow::Error)>,
 }
 
@@ -1510,6 +1549,58 @@ mod tests {
             assert_eq!(session(client).add_access("machine", "parent", "new", &mut false).unwrap(), has);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn only_the_status_409_is_a_conflict() {
+        let access = json!({
+            "grantedProjectPolicies": [{ "accessPolicy": { "grantedProjectId": "parent", "write": false } }],
+            "accessVersion": "one",
+        });
+        let read = || http("200 OK", "", &access);
+        let session = |client| UserSession {
+            client,
+            orgs: Vec::new(),
+        };
+
+        let reworded = http("409 Conflict", "", &json!({ "message": "something else entirely" }));
+        let (client, server) = answers(vec![read(), reworded, read(), http("200 OK", "", &Value::Null)]);
+        assert!(session(client).add_access("machine", "parent", "new", &mut false).unwrap());
+        assert_eq!(server.join().unwrap().len(), 4);
+
+        // The server gives only two answers, so a second try would fail in another way
+        let other = http("400 Bad Request", "", &json!({ "message": "409 Conflict" }));
+        let (client, server) = answers(vec![read(), other]);
+        let error = session(client).add_access("machine", "parent", "new", &mut false).unwrap_err();
+        assert_eq!(error.to_string(), "/api/service-accounts/machine/granted-policies: 400 409 Conflict");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn an_account_which_cannot_be_checked_does_not_hide_the_others() {
+        let org = org();
+        let sealed = |name: &str| encrypt(name, &org.key).unwrap();
+        let accounts = json!({ "data": [
+            { "id": "1", "name": sealed("a") }, { "id": "2", "name": sealed("b") }, { "id": "3", "name": sealed("c") },
+        ] });
+        let access = json!({
+            "grantedProjectPolicies": [{ "accessPolicy": { "grantedProjectId": "parent", "write": false } }],
+        });
+        let (client, server) = answers(vec![
+            http("200 OK", "", &accounts),
+            http("200 OK", "", &access),
+            http("500 Internal Server Error", "", &json!({ "message": "broken" })),
+            http("200 OK", "", &access),
+        ]);
+        let session = UserSession {
+            client,
+            orgs: Vec::new(),
+        };
+        let without = session.accounts_without(&org, "project", "parent").unwrap();
+        server.join().unwrap();
+        assert_eq!(without.missing, ["a", "c"]);
+        let unchecked: Vec<_> = without.unchecked.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(unchecked, ["b"]);
     }
 
     #[test]

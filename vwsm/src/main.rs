@@ -694,6 +694,14 @@ fn missing_access(name: &str, taken: &TakenOver) -> Option<String> {
     Some(message)
 }
 
+/// The last line of a run of `connect-collection` in which something failed, with both kinds of it.
+fn run_failure(refused: usize, unshared: usize) -> Option<String> {
+    let parts = [("Secrets not created", refused), ("Projects for which not all access was given", unshared)];
+    let parts: Vec<_> =
+        parts.iter().filter(|(_, count)| *count > 0).map(|(what, count)| format!("{what}: {count}")).collect();
+    (!parts.is_empty()).then(|| parts.join(". "))
+}
+
 /// An account without access to a new project gets none for the projects inside it which the same run creates after
 /// that, without an error there. So they are named with it, once. `taken` is in the order of creation.
 fn missing_inside(taken: &[(String, TakenOver)]) -> Vec<String> {
@@ -738,11 +746,23 @@ fn rename_project(session: &UserSession, org: &str, project: &str, name: &str) -
     };
     // The project is renamed already, so this is no reason to fail
     match session.accounts_without(org, project, parent) {
-        Ok(accounts) if accounts.is_empty() => {}
-        Ok(accounts) => warn(&format!(
-            "Hint: these machine accounts of the new parent have no access to the project: {}",
-            accounts.join(", ")
-        )),
+        Ok(without) => {
+            if !without.missing.is_empty() {
+                warn(&format!(
+                    "Hint: these machine accounts of the new parent have no access to the project: {}",
+                    without.missing.join(", ")
+                ));
+            }
+            for (account, error) in &without.unchecked {
+                warn(&format!("Warning: {account} could not be checked: {error:#}"));
+            }
+            if !without.unchecked.is_empty() {
+                warn(&format!(
+                    "Warning: look whether these machine accounts have the new parent: {}",
+                    names(&without.unchecked)
+                ));
+            }
+        }
         Err(error) => warn(&format!("Warning: can't check the machine accounts of the new parent: {error:#}")),
     }
     Ok(())
@@ -927,11 +947,8 @@ fn connect_collection(
     for error in unshared.iter().chain(&missing_inside(&shared)) {
         warn(&format!("Error: {error}"));
     }
-    if refused > 0 {
-        bail!("Secrets not created: {refused}")
-    }
-    if !unshared.is_empty() {
-        bail!("Projects for which not all access was given: {}", unshared.len())
+    if let Some(failure) = run_failure(refused, unshared.len()) {
+        bail!(failure)
     }
     Ok(())
 }
@@ -968,6 +985,17 @@ mod tests {
         );
         let unchecked = missing_access("P/a", &taken(&[], &[], &["c"])).unwrap();
         assert!(!unchecked.contains("Add it to"), "{unchecked}");
+    }
+
+    #[test]
+    fn one_error_names_both_kinds_of_failure() {
+        assert_eq!(run_failure(0, 0), None);
+        assert_eq!(run_failure(2, 0).unwrap(), "Secrets not created: 2");
+        assert_eq!(run_failure(0, 1).unwrap(), "Projects for which not all access was given: 1");
+        assert_eq!(
+            run_failure(2, 1).unwrap(),
+            "Secrets not created: 2. Projects for which not all access was given: 1"
+        );
     }
 
     #[test]

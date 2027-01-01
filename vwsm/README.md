@@ -145,6 +145,11 @@ Then the tool shows the machine accounts of the new parent that do not have the 
 1. Read the hint.
 2. Add the project to these machine accounts in the web vault, if they need it.
 
+The tool can also show machine accounts that it could not check. The rename stays done.
+
+1. Open each of these machine accounts in the web vault.
+2. Look if it has the new parent.
+
 ### Two-factor login
 
 The tool asks for the code if the account uses two-factor login.
