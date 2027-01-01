@@ -1,6 +1,6 @@
 [package]
 name = "vwsm"
-version = "0.1.0"
+version = "0.2.0"
 description = "Proof of concept CLI for the Secrets Manager API of this Vaultwarden fork"
 edition = "2024"
 # It links the GPL-3.0 crates of Bitwarden's sdk-internal
