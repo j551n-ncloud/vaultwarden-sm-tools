@@ -9,7 +9,10 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeDelta, Utc};
-use clap::{Args, Parser, Subcommand};
+use clap::{
+    Args, Parser, Subcommand,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
 use serde_json::Value;
 use uuid::Uuid;
 use vwsm::{
@@ -30,7 +33,7 @@ use vwsm::{
 #[command(version)]
 struct Cli {
     /// Address of the server
-    #[arg(long, env = "VWSM_SERVER")]
+    #[arg(long, env = "VWSM_SERVER", hide_env_values = true)]
     server: String,
     #[command(subcommand)]
     command: Command,
@@ -45,8 +48,8 @@ enum Command {
     Projects,
     /// Run a command with secrets as environment variables, so that nothing has to print them
     ///
-    /// The command and everything it starts can read them. This isn't a sandbox: a program of the same user can also
-    /// read the environment of vwsm itself, with the access token in it.
+    /// The command and everything it starts can read them. This isn't a sandbox: a program of the same user can read
+    /// them and the environment of other programs of that user, which may have the access token.
     Run {
         /// Name of a secret to pass on, as a variable with that name. Can be used more than once
         #[arg(long = "env", value_name = "NAME", required_unless_present = "all")]
@@ -108,6 +111,9 @@ enum SecretCommand {
         /// Keep a line break at the end of the value from stdin
         #[arg(long, requires = "value")]
         exact: bool,
+        /// Let the new value from stdin or the prompt be empty
+        #[arg(long, requires = "value")]
+        allow_empty: bool,
         /// Only if nobody changed the secret since this date, which `list` shows
         #[arg(long, value_name = "DATE")]
         if_revision: Option<DateTime<Utc>>,
@@ -132,7 +138,7 @@ enum SecretCommand {
 struct AdminArgs {
     /// Your email address. Most commands need an Owner or Admin. The password comes from VWSM_PASSWORD or a prompt, and the code of a
     /// two-factor login from VWSM_TOTP or a prompt
-    #[arg(long, env = "VWSM_EMAIL")]
+    #[arg(long, env = "VWSM_EMAIL", hide_env_values = true)]
     email: String,
     #[command(subcommand)]
     command: AdminCommand,
@@ -327,15 +333,91 @@ fn warn(line: &str) {
     eprintln!("{}", printable(line));
 }
 
-/// Only for values, which have to stay exactly as they are.
+/// Only for values, which have to stay exactly as they are, except on a terminal.
 #[allow(clippy::print_stdout)]
 fn print_value(value: &str) {
-    println!("{value}");
+    let shown = std::io::stdout().is_terminal().then(|| for_terminal(value)).flatten();
+    match shown {
+        Some(shown) => {
+            println!("{shown}");
+            warn("Warning: the value has control characters, which are shown as codes. A pipe gets the exact value.");
+        }
+        None => println!("{value}"),
+    }
+}
+
+/// The value with the characters which steer a terminal as codes, like `\u001b`, which JSON reads too. `None` if there
+/// are none. Line breaks and tabs stay.
+fn for_terminal(value: &str) -> Option<String> {
+    let mut shown = String::with_capacity(value.len());
+    let mut changed = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        let harmless = !c.is_control() || matches!(c, '\n' | '\t') || c == '\r' && chars.peek() == Some(&'\n');
+        if harmless {
+            shown.push(c);
+        } else {
+            changed = true;
+            shown += &format!("\\u{:04x}", u32::from(c));
+        }
+    }
+    changed.then_some(shown)
+}
+
+/// What is wrong with the arguments, without anything which was typed: a token or a value typed in the wrong place would
+/// end up in the log of a job. clap's own messages repeat it.
+fn usage_error(error: &clap::Error) -> Vec<String> {
+    let context = |kind| match error.get(kind) {
+        Some(ContextValue::String(text)) => Some(text.clone()),
+        Some(ContextValue::Strings(texts)) => Some(texts.join(", ")),
+        Some(ContextValue::StyledStr(text)) => Some(text.to_string()),
+        _ => None,
+    };
+    // Only for the kinds where these are names from the definition above, not what was typed
+    let argument = || context(ContextKind::InvalidArg).unwrap_or_else(|| "an argument".to_owned());
+    let message = match error.kind() {
+        ErrorKind::UnknownArgument => "Unexpected argument".to_owned(),
+        ErrorKind::InvalidSubcommand => "Unknown command".to_owned(),
+        ErrorKind::MissingSubcommand => "A command is missing".to_owned(),
+        ErrorKind::MissingRequiredArgument => format!("Missing: {}", argument()),
+        ErrorKind::ArgumentConflict => match context(ContextKind::PriorArg) {
+            Some(other) => format!("{} cannot be used with {other}", argument()),
+            None => "Arguments which cannot be used together".to_owned(),
+        },
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation | ErrorKind::NoEquals | ErrorKind::TooManyValues => {
+            let possible = context(ContextKind::ValidValue).filter(|values| !values.is_empty());
+            let possible = possible.map(|values| format!(". Possible values: {values}")).unwrap_or_default();
+            format!("Invalid value for {}{possible}", argument())
+        }
+        _ => "Invalid arguments".to_owned(),
+    };
+    let mut lines = vec![format!("Error: {message}. What was typed is not repeated, it could be a secret.")];
+    lines.extend(context(ContextKind::Usage));
+    lines.push("For more information, try '--help'.".to_owned());
+    lines
 }
 
 fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // The help and the version, which have nothing of what was typed
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            error.exit()
+        }
+        Err(error) => {
+            usage_error(&error).iter().for_each(|line| warn(line));
+            return ExitCode::from(2);
+        }
+    };
     // In one line, since the server writes parts of it
-    command(Cli::parse()).unwrap_or_else(|error| {
+    command(cli).unwrap_or_else(|error| {
         warn(&format!("Error: {error:#}"));
         ExitCode::FAILURE
     })
@@ -428,11 +510,19 @@ fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
             value,
             generate,
             exact,
+            allow_empty,
             if_revision,
         } => {
             let value = match (value, generate) {
                 (_, true) => Some(random_value()),
-                (true, _) => Some(read_value(exact)?),
+                (true, _) => {
+                    let value = read_value(exact)?;
+                    // A command which failed at the start of a pipe gives nothing, which must not replace a value
+                    if value.is_empty() && !allow_empty {
+                        bail!("The new value is empty, so nothing was changed. To empty the secret, add --allow-empty")
+                    }
+                    Some(value)
+                }
                 _ => None,
             };
             if name.is_none() && value.is_none() {
@@ -524,7 +614,20 @@ fn run(
         let id: Uuid = secret.id.parse()?;
         child.env(&secret.name, value_of(session, &id)?);
     }
-    let status = child.status().with_context(|| format!("Can't run {}", command[0]))?;
+    start(child).with_context(|| format!("Can't run {}", command[0]))
+}
+
+/// The command takes the place of vwsm, so that nothing with the access token and the organization key stays around, and
+/// a signal to the job reaches the command itself.
+#[cfg(unix)]
+fn start(mut child: std::process::Command) -> std::io::Result<ExitCode> {
+    // Only returns if the command can't be started
+    Err(std::os::unix::process::CommandExt::exec(&mut child))
+}
+
+#[cfg(not(unix))]
+fn start(mut child: std::process::Command) -> std::io::Result<ExitCode> {
+    let status = child.status()?;
     Ok(status.code().and_then(|code| u8::try_from(code).ok()).map_or(ExitCode::FAILURE, ExitCode::from))
 }
 
@@ -1093,6 +1196,17 @@ mod tests {
                 assert_eq!(parse(command, who).err().unwrap().exit_code(), 2);
             }
         }
+    }
+
+    #[test]
+    fn a_terminal_gets_no_characters_which_steer_it() {
+        for value in ["", "plain ü", "-----BEGIN\nabc\r\ndef\ttab\n"] {
+            assert_eq!(for_terminal(value), None, "{value:?}");
+        }
+        assert_eq!(
+            for_terminal("a\u{1b}]52;c;eA==\u{7}\u{9b}\u{7f}\rb\n").unwrap(),
+            "a\\u001b]52;c;eA==\\u0007\\u009b\\u007f\\u000db\n"
+        );
     }
 
     #[test]

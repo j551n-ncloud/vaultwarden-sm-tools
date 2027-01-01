@@ -16,12 +16,12 @@ use bitwarden_crypto::{
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use ureq::http::StatusCode;
+use ureq::{http::StatusCode, tls::TlsConfig};
 use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::{
-    certificate, collection, names,
+    certificate, collection, names, settings,
     state::{Session, Store},
     token::{AccessToken, Seed},
 };
@@ -64,7 +64,13 @@ impl Client {
             .http_status_as_error(false)
             .accept("application/json")
             .max_redirects(0)
-            .https_only(server.starts_with("https://"));
+            .https_only(server.starts_with("https://"))
+            // An unattended job must never hang
+            .timeout_connect(Some(settings::CONNECT_TIMEOUT))
+            .timeout_global(Some(settings::timeout()?));
+        if let Some(roots) = settings::roots()? {
+            config = config.tls_config(TlsConfig::builder().root_certs(roots).build());
+        }
         if is_loopback {
             // http through a proxy would leave this computer unencrypted
             config = config.proxy(None);
@@ -1454,6 +1460,47 @@ mod tests {
     use std::io::{BufRead, BufReader, Read, Write};
 
     use super::*;
+
+    /// Both protections are the crate's, so these notice if a new version of it drops them.
+    #[test]
+    fn a_ciphertext_without_or_with_a_wrong_mac_is_refused() {
+        let key = SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::Aes256CbcHmac);
+        let sealed = encrypt("value", &key).unwrap();
+        assert_eq!(decrypt(&sealed, &key).unwrap(), "value");
+        let parts: Vec<&str> = sealed.strip_prefix("2.").unwrap().split('|').collect();
+        let other = encrypt("other", &key).unwrap();
+        let other_mac = other.rsplit('|').next().unwrap();
+        assert!(decrypt(&format!("2.{}|{}|{other_mac}", parts[0], parts[1]), &key).is_err());
+        // The same without the MAC, as the old type which has none
+        assert!(decrypt(&format!("0.{}|{}", parts[0], parts[1]), &key).is_err());
+    }
+
+    /// The server names the cost of the key derivation. One which is too low would make the hash, which is sent to it,
+    /// cheap to guess.
+    #[test]
+    fn a_cheap_key_derivation_is_refused() {
+        let number = |n| NonZeroU32::new(n).unwrap();
+        let derive = |kdf| MasterKey::derive("password", "a@example.com", &kdf);
+        assert!(
+            derive(Kdf::PBKDF2 {
+                iterations: number(4999)
+            })
+            .is_err()
+        );
+        assert!(
+            derive(Kdf::PBKDF2 {
+                iterations: number(1)
+            })
+            .is_err()
+        );
+        let argon = |iterations, memory| Kdf::Argon2id {
+            iterations: number(iterations),
+            memory: number(memory),
+            parallelism: number(1),
+        };
+        assert!(derive(argon(1, 64)).is_err());
+        assert!(derive(argon(3, 1)).is_err());
+    }
 
     #[test]
     fn a_bulk_answer_must_name_the_id_without_an_error() {

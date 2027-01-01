@@ -196,9 +196,12 @@ fn exactly(stored: &[&str], name: &str, any_case: bool) -> String {
     (2..=stored.len() + 2).map(padded).find(free).unwrap_or(short)
 }
 
-/// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere. Such a
-/// list is never complete, which is why `--env` is the safer way.
-const DENIED: [&str; 43] = [
+/// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere.
+///
+/// The list is small on purpose. It stops the well-known names which make a program run code, as GitHub Actions does for
+/// `NODE_OPTIONS` and as Doppler's guide warns for `LD_PRELOAD`, `PROMPT_COMMAND` and `DYLD_INSERT_LIBRARIES`. It is not
+/// complete and can not be: whoever may write a secret which a job runs with must be trusted to that extent.
+const DENIED: [&str; 63] = [
     "BASH_ENV",
     "ENV",
     "SHELLOPTS",
@@ -242,6 +245,29 @@ const DENIED: [&str; 43] = [
     "TAR_OPTIONS",
     "GCONV_PATH",
     "GLIBC_TUNABLES",
+    // Code which a shell, an interpreter, a compiler or a TLS library loads
+    "FPATH",
+    "MODULE_PATH",
+    "BASH_LOADABLES_PATH",
+    "LUA_INIT",
+    "CLASSPATH",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    "R_PROFILE",
+    "R_PROFILE_USER",
+    "DOTNET_STARTUP_HOOKS",
+    "RUSTC_WRAPPER",
+    "OPENSSL_ENGINES",
+    // Commands which an editor runs at its start
+    "VIMINIT",
+    "GVIMINIT",
+    "EXINIT",
+    // Where every later command reads its configuration, or whom it trusts
+    "ANSIBLE_CONFIG",
+    "XDG_CONFIG_HOME",
+    "CURL_HOME",
+    "NODE_EXTRA_CA_CERTS",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
 ];
 const DENIED_PREFIXES: [&str; 11] =
     ["LD_", "DYLD_", "PYTHON", "PERL", "RUBY", "GEM_", "GIT_", "SSH_", "SSL_CERT_", "VWSM_", "NPM_CONFIG_"];
@@ -375,6 +401,67 @@ pub fn select<'a>(list: &'a SecretList, names: Option<&[String]>) -> Result<Vec<
 mod tests {
     use super::*;
     use crate::api::Unreadable;
+
+    #[test]
+    fn single_names_which_load_code_are_refused() {
+        for name in [
+            "FPATH",
+            "MODULE_PATH",
+            "BASH_LOADABLES_PATH",
+            "LUA_INIT",
+            "CLASSPATH",
+            "PHPRC",
+            "PHP_INI_SCAN_DIR",
+            "R_PROFILE",
+            "R_PROFILE_USER",
+            "DOTNET_STARTUP_HOOKS",
+            "RUSTC_WRAPPER",
+            "OPENSSL_ENGINES",
+            "VIMINIT",
+            "GVIMINIT",
+            "EXINIT",
+            "ANSIBLE_CONFIG",
+            "XDG_CONFIG_HOME",
+            "CURL_HOME",
+            "NODE_EXTRA_CA_CERTS",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+        ] {
+            assert!(check_variable_name(name).is_err(), "{name}");
+            assert!(check_variable_name(&name.to_ascii_lowercase()).is_err(), "{name}");
+        }
+    }
+
+    /// The list is small on purpose, so that jobs with ordinary secrets keep working.
+    #[test]
+    fn common_names_of_credentials_are_accepted() {
+        for name in [
+            "DOCKER_PASSWORD",
+            "DOCKER_USERNAME",
+            "DOCKER_HOST",
+            "NODE_AUTH_TOKEN",
+            "NPM_TOKEN",
+            "CARGO_REGISTRY_TOKEN",
+            "YARN_NPM_AUTH_TOKEN",
+            "POETRY_PYPI_TOKEN_PYPI",
+            "UV_PUBLISH_TOKEN",
+            "PIP_INDEX_URL",
+            "BUNDLE_GEMS__EXAMPLE__COM",
+            "HELM_REGISTRY_PASSWORD",
+            "ANSIBLE_VAULT_PASSWORD",
+            "KUBECONFIG",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GITHUB_TOKEN",
+            "GH_TOKEN",
+            "DB_PASSWORD",
+            "DATABASE_URL",
+            "PGPASSWORD",
+        ] {
+            assert!(check_variable_name(name).is_ok(), "{name}");
+        }
+    }
 
     #[test]
     fn names_which_decide_about_access_never_look_the_same() {
