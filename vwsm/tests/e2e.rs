@@ -115,7 +115,10 @@ fn sign_up(name: &str) -> (String, UserSession) {
     });
     session.client.post("/api/organizations", &body).unwrap();
     // Again, since the organization key is loaded at login
-    (email.clone(), UserSession::login(&server(), &email, PASSWORD).unwrap())
+    let session = UserSession::login(&server(), &email, PASSWORD).unwrap();
+    // A new organization is off
+    session.switch_secrets_manager(&session.orgs[0], true).unwrap();
+    (email, session)
 }
 
 #[track_caller]
@@ -2131,6 +2134,38 @@ fn a_refused_saved_session_is_replaced_once() {
     let used: Vec<&str> = asked.iter().map(|(_, authorization)| authorization.as_str()).collect();
     assert_eq!(used, ["", &old, &old, "", &new, &new, &new, "", &new, "", &new]);
     assert_eq!(asked.iter().filter(|(line, _)| line.contains("/identity/")).count(), 4);
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_refused_login_after_a_saved_session_is_not_taken_for_an_outage() {
+    let (mut login, token) = fake_login();
+    login["expires_in"] = 3600.into();
+    let secret = Uuid::new_v4().to_string();
+    // What a machine of an organization which is off gets: the saved session is gone, and the login is refused
+    let (server, requests) = serve(vec![
+        ("200 OK", login),
+        ("200 OK", json!({ "data": [{ "id": secret, "error": null }] })),
+        ("401 Unauthorized", json!({ "message": "Access token was revoked" })),
+        ("400 Bad Request", json!({ "message": "Invalid access token" })),
+    ]);
+    let home = test_home(&Uuid::new_v4().to_string());
+    let delete = || {
+        at_home(env!("CARGO_BIN_EXE_vwsm"), &home)
+            .args(["secret", "delete", &secret])
+            .env("VWSM_SERVER", &server)
+            .env("VWSM_ACCESS_TOKEN", &token)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(stdout(&delete()), "");
+    let output = delete();
+    assert!(!output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "Error: /identity/connect/token: 400 Invalid access token\n");
+    // One login, and nothing is tried again after it was refused
+    assert_eq!(requests.try_iter().count(), 4);
+    let saved = home.join(".local/state/vwsm");
+    assert_eq!(std::fs::read_dir(saved).unwrap().count(), 0, "the refused session is kept");
     std::fs::remove_dir_all(home).unwrap();
 }
 

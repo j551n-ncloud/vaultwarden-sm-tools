@@ -52,11 +52,12 @@ A member can only use some commands. See [Use as a member](#use-as-a-member).
 
 1. Set your email address: `export VWSM_EMAIL=you@example.com`.
 2. Show your organizations: `vwsm admin orgs`.
-3. Create a project: `vwsm admin create-project <org> infra`.
-4. Create a secret: `vwsm admin create-secret <org> <project> DB_PASSWORD`.
-5. Create a machine account: `vwsm admin create-machine <org> <project> ci`.
-6. Create an access token: `vwsm admin create-token <org> <machine> ci --expires-days 90`.
-7. Store the token in a safe location. The tool cannot show it again.
+3. If the Secrets Manager of the organization is off, switch it on: `vwsm admin enable <org>`. You must be an Owner.
+4. Create a project: `vwsm admin create-project <org> infra`.
+5. Create a secret: `vwsm admin create-secret <org> <project> DB_PASSWORD`.
+6. Create a machine account: `vwsm admin create-machine <org> <project> ci`.
+7. Create an access token: `vwsm admin create-token <org> <machine> ci --expires-days 90`.
+8. Store the token in a safe location. The tool cannot show it again.
 
 The tool asks for the master password and for the value of the secret.
 At the prompt for a value, type or paste one line only.
@@ -64,6 +65,12 @@ The tool refuses several lines, and also a line that starts with `-----BEGIN`. I
 For a value with several lines, for example a private key, use stdin: `vwsm admin create-secret <org> <project> KEY < file`.
 
 The tool refuses a machine account or a project that is not in the organization `<org>`.
+
+CAUTION: `vwsm admin disable <org>` stops all machine accounts of the organization. They cannot read any more.
+
+An Owner switches the Secrets Manager of an organization off with `vwsm admin disable <org>`.
+A new organization is off. The tool deletes nothing. After `vwsm admin enable <org>`, all data is there again.
+While it is off, a machine account gets the message of a refused login.
 
 WARNING: The tokens of a machine account still work after an Owner or Admin leaves or loses the role.
 A token belongs to the machine account, not to the person.

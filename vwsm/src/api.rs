@@ -523,6 +523,16 @@ impl UserSession {
         self.orgs.iter().find(|org| org.id == id).ok_or_else(|| anyhow!("You are not in that organization"))
     }
 
+    /// Switches the Secrets Manager of the organization on or off, which only an Owner can. Nothing is deleted.
+    pub fn switch_secrets_manager(&self, org: &Org, enabled: bool) -> Result<()> {
+        let path = format!("/api/organizations/{}/secrets-manager", org.id);
+        let answer = self.client.put(&path, &json!({ "enabled": enabled }))?;
+        if answer["enabled"] != enabled {
+            bail!("The server did not switch the Secrets Manager")
+        }
+        Ok(())
+    }
+
     pub fn create_project(&self, org: &Org, name: &str) -> Result<String> {
         let body = json!({ "name": encrypt(name, &org.key)? });
         let project = self.client.post(&format!("/api/organizations/{}/projects", org.id), &body)?;

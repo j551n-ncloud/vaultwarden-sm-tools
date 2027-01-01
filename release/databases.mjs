@@ -281,7 +281,8 @@ async function event(org, entry, type) {
 }
 
 async function seed(signUp) {
-  const account = await signUp("Anna", { orgs: ["Homelab", "Deleted later"] });
+  // The official server has no switch, and nothing here uses the Secrets Manager
+  const account = await signUp("Anna", { orgs: ["Homelab", "Deleted later"], secretsManager: false });
   const member = await signUp("Ben", { orgs: [] });
   const [org, deleted] = account.orgs;
   await account.invite(org, member, 2);

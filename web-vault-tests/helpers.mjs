@@ -106,13 +106,15 @@ class Account {
   /** When something of the account changed last, so that its apps sync again. */
   revisionDate = () => this.get("api/accounts/revision-date");
 
-  async createOrg(name) {
+  /** With the Secrets Manager switched on, which a new organization doesn't have. The official server can't. */
+  async createOrg(name, { secretsManager = true } = {}) {
     const key = randomBytes(64);
     const { id } = await this.post("api/organizations", {
       name, billingEmail: this.email, collectionName: encrypt(key, "Default"), key: wrap(this.publicKey, key), planType: 0,
     });
     const org = new Org(this, id, name, key);
     this.orgs.push(org);
+    if (secretsManager) await org.switchSecretsManager(true);
     return org;
   }
 
@@ -144,7 +146,7 @@ class Account {
   }
 }
 
-export async function signUp(name, { orgs = [`${name}'s homelab`] } = {}) {
+export async function signUp(name, { orgs = [`${name}'s homelab`], secretsManager = true } = {}) {
   const account = new Account(name);
   const expand = (label) => createHmac("sha256", account.masterKey).update(`${label}\x01`).digest();
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -167,7 +169,7 @@ export async function signUp(name, { orgs = [`${name}'s homelab`] } = {}) {
     },
   });
   await account.login();
-  for (const org of orgs) await account.createOrg(org);
+  for (const org of orgs) await account.createOrg(org, { secretsManager });
   return account;
 }
 
@@ -262,6 +264,13 @@ class Org {
     const { groups } = await this.owner.get(`${path}?includeGroups=true`);
     await this.owner.put(path, { type, collections: [], groups, permissions: {} });
   }
+
+  /** Only an Owner can. While it is off, nothing else of the Secrets Manager answers for the organization. */
+  async switchSecretsManager(enabled) {
+    assert.deepEqual(await this.owner.put(`api/organizations/${this.id}/secrets-manager`, { enabled }), { enabled });
+  }
+
+  secretsManagerSwitch = () => this.owner.get(`api/organizations/${this.id}/secrets-manager`);
 
   revokeMember = (memberId) => this.owner.put(`api/organizations/${this.id}/users/${memberId}/revoke`, {});
   removeMember = (memberId) => this.owner.call("DELETE", `api/organizations/${this.id}/users/${memberId}`);

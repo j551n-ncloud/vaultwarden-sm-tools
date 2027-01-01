@@ -3,6 +3,8 @@
 These tests use the web vault in a real browser, like a person.
 Each run starts its own Vaultwarden with an empty data folder. The tests do not use your server or your data.
 
+The Secrets Manager of a new organization is off. `helpers.mjs` switches it on for each organization that it makes.
+
 The tests also run `vwsm`. They show that the web vault, the server and `vwsm` operate together.
 The encryption in `helpers.mjs` does not use code of the web vault. Thus the tests find errors in the encryption of the web vault.
 

@@ -142,6 +142,15 @@ struct AdminArgs {
 enum AdminCommand {
     /// List your organizations
     Orgs,
+    /// Switch the Secrets Manager of an organization on, which only an Owner can. A new organization is off
+    Enable {
+        org: Uuid,
+    },
+    /// Switch the Secrets Manager of an organization off, which only an Owner can. Its machine accounts can't read
+    /// any more. Nothing is deleted
+    Disable {
+        org: Uuid,
+    },
     /// Create a project and print its id
     CreateProject {
         org: Uuid,
@@ -533,6 +542,12 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
                 out(&format!("{}  {}", org.id, org.name));
             }
         }
+        AdminCommand::Enable {
+            org,
+        } => session.switch_secrets_manager(session.org(&org.to_string())?, true)?,
+        AdminCommand::Disable {
+            org,
+        } => session.switch_secrets_manager(session.org(&org.to_string())?, false)?,
         AdminCommand::CreateProject {
             org,
             name,
