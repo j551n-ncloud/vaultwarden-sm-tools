@@ -74,6 +74,7 @@ To run only one file, add its path: `node web-vault-tests/run.mjs web-vault-test
 | `IMAGE` | The name of a Docker image. The tests then use this image, not `VAULTWARDEN` and `WEB_VAULT_FOLDER` |
 
 The file `without-groups.mjs` tests a server with groups off. A run of all tests does not include it.
+It writes a group into the database of the server, because the server cannot make one with groups off.
 The script `release/check.sh browser` runs it. To run it without the script, do this step:
 
 - Run `ORG_GROUPS_ENABLED=false node web-vault-tests/run.mjs web-vault-tests/without-groups.mjs`.

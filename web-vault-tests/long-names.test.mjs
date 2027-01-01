@@ -41,8 +41,10 @@ async function fits(page, scope, label) {
     .map((element) => `${element.tagName} ${element.scrollWidth} > ${element.clientWidth}`));
   assert.deepEqual(wide, [], `${label} scrolls sideways`);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${label}: the page scrolls sideways`);
-  for (const found of await scope.first().locator("button:visible").all()) {
-    const { x, width } = await found.boundingBox();
+  // All at once: one after the other, a button can be drawn anew in between
+  const buttons = await scope.first().locator("button:visible").evaluateAll((all) =>
+    all.map((button) => button.getBoundingClientRect()).map(({ x, width }) => ({ x, width })));
+  for (const { x, width } of buttons) {
     assert.ok(x >= -1 && x + width <= page.viewportSize().width + 1, `${label}: a button is at ${x} to ${x + width}`);
   }
 }
