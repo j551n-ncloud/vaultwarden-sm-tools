@@ -106,6 +106,7 @@ This includes values from vault entries that the person cannot see in the passwo
 Use exactly one of `--member` and `--group`.
 For `<org>` and `<project>`, use the ID.
 The tool ignores upper and lower case in an email address. It compares a group name exactly.
+For names that look the same, see [Names that look the same](#names-that-look-the-same).
 
 `give-access` adds an entry or changes its level. Without `--write`, the level is read.
 Thus `give-access` without `--write` changes a write entry to read.
@@ -133,22 +134,40 @@ The commands fail with exit code 1 in these cases:
 | Condition |
 |---|
 | The member or the group does not exist. |
-| Two groups have the name. |
-| Two members have the email. |
+| Two groups have the name, or names that look the same. |
+| Two members have the email, or emails that look the same. |
 | You use `--group` and the server has groups off. |
 | The server refuses the request. |
 
 Wrong arguments give exit code 2.
-`give-access` also sends the email or the group name to the server.
+`give-access` and `remove-access` also send the email or the group name to the server.
 The server changes nothing if the member or group has a different one at that moment.
+A server from an older version of this fork ignores these names, thus it does not refuse such a change.
 
 If a second person changes the entries at the same time, the tool reads them again and tries one more time.
 The tool does this also if the server refuses the name.
 The tool reads the name again. The command stops if the name now means a different member or group, or none.
 
-`remove-access` does not send the name. The tool can only find the name before it removes the entry.
+#### Names that look the same
+
+Two names can be different and still look the same on your screen. Examples are:
+
+- a name with a space or an invisible character at the end
+- a letter such as `ë` that is stored as one character, or as `e` and two dots
 
 `list-access` shows characters that you cannot see as a code, for example `\u{200b}`. It shows `\` as `\\`.
+If a name stores letters and marks separately, `list-access` shows each character beyond ASCII as a code.
+
+The tool never chooses a name that only looks like your argument.
+If two or more names look the same, the command stops and shows each name with codes.
+
+1. Copy the name with codes that you want, from the error message or from `list-access`.
+2. Put it in single quotes: `--group 'Ops\u{200b}'`.
+
+The error message writes at least one character as a code, for example `'\u{4f}ps'` for `Ops`.
+If two groups have exactly the same name, rename one of them.
+
+CAUTION: The tool does not find letters from different alphabets that look the same, for example a Latin and a Cyrillic `a`.
 
 ### Use as a member
 

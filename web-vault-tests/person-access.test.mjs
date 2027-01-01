@@ -524,11 +524,168 @@ test("vwsm gives a group which is renamed before it writes nothing, and no other
   assert.deepEqual(await stored(), before);
 });
 
-test("vwsm sends a name which the server accepts", async () => {
+/** Records the changes of access which vwsm sends. */
+function recordPuts(context) {
+  const bodies = [];
+  onVwsmRequest((method, path, body) => {
+    if (method === "PUT" && path.endsWith("/granted-policies")) bodies.push(JSON.parse(body));
+  });
+  context.after(() => onVwsmRequest(null));
+  return bodies;
+}
+
+test("vwsm sends the name of what it gives and takes, and the server accepts it", async (context) => {
   const { org, project, ben, group } = await withNames();
+  const puts = recordPuts(context);
+  /** The names in the last request, by the id they are for, of one of the four arrays. */
+  const names = (list) => (puts.at(-1)[list] ?? []).filter((entry) => "expectedName" in entry).map((entry) => [entry.grantedId, entry.expectedName]);
   await vwsmAdmin(alice, ["give-access", org.id, project, "--member", ben.account.email.toUpperCase()]);
+  assert.deepEqual(names("userGrantedPolicyRequests"), [[ben.id, ben.account.email]]);
   await vwsmAdmin(alice, ["give-access", org.id, project, "--group", "Developers", "--write"]);
+  assert.deepEqual(names("groupGrantedPolicyRequests"), [[group, "Developers"]]);
   await vwsmAdmin(alice, ["give-access", org.id, project, "--member", ben.account.email, "--write"]);
   const { members, groups } = await org.access(project);
   assert.deepEqual([members, groups], [{ [ben.id]: "write" }, { [group]: "write" }]);
+
+  await vwsmAdmin(alice, ["remove-access", org.id, project, "--group", "Developers"]);
+  assert.deepEqual(names("groupRemovedPolicyRequests"), [[group, "Developers"]]);
+  assert.equal(puts.at(-1).userRemovedPolicyRequests, undefined);
+  await vwsmAdmin(alice, ["remove-access", org.id, project, "--member", ben.account.email.toUpperCase()]);
+  assert.deepEqual(names("userRemovedPolicyRequests"), [[ben.id, ben.account.email]]);
+  const after = await org.access(project);
+  assert.deepEqual([after.members, after.groups, puts.length], [{}, {}, 5]);
+});
+
+// What is taken away is named too (Addition 18d)
+
+/** `withNames`, with an entry for the member and one for the group, and one of another member which stays. */
+async function withEntries() {
+  const world = await withNames();
+  const { org, project, ben, group } = world;
+  const cara = await org.addMember("Cara");
+  await org.setAccess(project, { members: { [ben.id]: "write", [cara.id]: "read" }, groups: { [group]: "read" } });
+  return { ...world, cara, kept: { members: { [cara.id]: "read" }, groups: {} } };
+}
+
+test("a group which was renamed is not taken away, also not when another one has the name now", async () => {
+  const { org, project, ben, group, cara, stored } = await withEntries();
+  const [read] = await stored();
+  await org.editGroup(group, { name: "Contractors" });
+  await org.createGroup("Developers");
+  const before = await stored();
+  assert.equal(before[0].version, read.version);
+  const without = { members: { [ben.id]: "write", [cara.id]: "read" } };
+  await refused(org.setAccess(project, without, read.version, {}, { groups: { [group]: "Developers" } }), 409);
+  await refused(org.takeAccess(project, { group }, "Developers"), 409);
+  // A wrong email of a member is the same, and refuses the group with its right name too
+  await refused(org.takeAccess(project, { member: ben.id }, cara.account.email), 409);
+  await refused(org.setAccess(project, { members: { [cara.id]: "read" } }, undefined, {}, {
+    members: { [ben.id]: cara.account.email }, groups: { [group]: "Contractors" },
+  }), 409);
+  assert.deepEqual(await stored(), before);
+});
+
+test("the right name takes it away, an email in any case", async () => {
+  const { org, project, ben, group, kept } = await withEntries();
+  await org.takeAccess(project, { group }, "Developers");
+  await org.takeAccess(project, { member: ben.id }, ben.account.email.toUpperCase());
+  const { members, groups } = await org.access(project);
+  assert.deepEqual({ members, groups }, kept);
+});
+
+test("a member or group which was deleted meanwhile is a conflict", async () => {
+  const { org, project, ben, group, cara, stored } = await withEntries();
+  await org.deleteGroup(group);
+  await org.removeMember(ben.id);
+  const before = await stored();
+  const access = { members: { [cara.id]: "read" } };
+  await refused(org.setAccess(project, access, undefined, {}, { groups: { [group]: "Developers" } }), 409);
+  await refused(org.setAccess(project, access, undefined, {}, { members: { [ben.id]: ben.account.email } }), 409);
+  assert.deepEqual(await stored(), before);
+});
+
+test("what is taken away can't also be given, named twice or be more than 500 with the others", async () => {
+  const { org, project, ben, group, stored } = await withEntries();
+  const before = await stored();
+  const path = `api/projects/${project}/granted-policies`;
+  const given = (grantedId) => ({ grantedId, read: true, write: false });
+  const taken = (grantedId, expectedName = "x") => ({ grantedId, expectedName });
+  const put = (body) => alice.put(path, { userGrantedPolicyRequests: [], groupGrantedPolicyRequests: [], ...body });
+  const email = ben.account.email;
+  await refused(put({ userGrantedPolicyRequests: [given(ben.id)], userRemovedPolicyRequests: [taken(ben.id, email)] }), 400);
+  await refused(put({ groupGrantedPolicyRequests: [given(group)], groupRemovedPolicyRequests: [taken(group, "Developers")] }), 400);
+  await refused(put({ userRemovedPolicyRequests: [taken(ben.id, email), taken(ben.id, email)] }), 400);
+  await refused(put({ groupRemovedPolicyRequests: [taken(group, "Developers"), taken(group, "Developers")] }), 400);
+  const many = (entry, count) => Array.from({ length: count }, () => entry(randomUUID()));
+  await refused(put({
+    userGrantedPolicyRequests: many(given, 126), groupGrantedPolicyRequests: many(given, 125),
+    userRemovedPolicyRequests: many(taken, 125), groupRemovedPolicyRequests: many(taken, 125),
+  }), 400);
+  // The name is required, whichever way the server says that
+  await assert.rejects(put({ groupRemovedPolicyRequests: [{ grantedId: group }] }), ({ status }) => status === 400 || status === 422);
+  assert.deepEqual(await stored(), before);
+});
+
+test("naming one without an entry is no error, if the name fits", async () => {
+  const { org, project, ben, group, cara, kept } = await withEntries();
+  await org.setAccess(project, kept);
+  await org.setAccess(project, kept, undefined, {}, { members: { [ben.id]: ben.account.email }, groups: { [group]: "Developers" } });
+  const { members, groups } = await org.access(project);
+  assert.deepEqual({ members, groups }, kept);
+  // The name still has to fit, and the id to be one of the organization
+  await refused(org.setAccess(project, kept, undefined, {}, { members: { [ben.id]: cara.account.email } }), 409);
+  await refused(org.setAccess(project, kept, undefined, {}, { groups: { [randomUUID()]: "Developers" } }), 409);
+});
+
+test("without the removed arrays what is left out is taken away as before", async () => {
+  const { org, project, group, kept } = await withEntries();
+  await org.editGroup(group, { name: "Renamed" });
+  await org.setAccess(project, kept);
+  const { members, groups } = await org.access(project);
+  assert.deepEqual({ members, groups }, kept);
+});
+
+test("vwsm does not take away a group which is renamed before it writes, and no other one either", async (context) => {
+  const { org, project, group, stored } = await withEntries();
+  const before = await stored();
+  let writes = 0;
+  onVwsmRequest(async (method, path) => {
+    if (method !== "PUT" || !path.endsWith("/granted-policies")) return;
+    if (writes++) return;
+    await org.editGroup(group, { name: "Contractors" });
+    await org.createGroup("Developers");
+  });
+  context.after(() => onVwsmRequest(null));
+  const { code, stderr } = await vwsmAdminResult(alice, ["remove-access", org.id, project, "--group", "Developers"]);
+  assert.equal(code, 1, stderr);
+  assert.match(stderr, /The members or groups changed meanwhile, nothing was changed/);
+  assert.equal(writes, 1);
+  assert.deepEqual(await stored(), before);
+});
+
+// Names which look the same
+
+test("vwsm refuses a name which another group only looks like, and takes it as list-access prints it", async () => {
+  const { org, project, group } = await withNames();
+  const composed = await org.createGroup("Zo\u00eb");
+  const decomposed = await org.createGroup("Zoe\u0308");
+  const blank = await org.createGroup("Developers\u2800");
+  const groups = async () => (await org.access(project)).groups;
+  for (const name of ["Developers", "Zo\u00eb", "Zoe\u0308"]) {
+    const { code, stderr } = await vwsmAdminResult(alice, ["give-access", org.id, project, "--group", name]);
+    assert.equal(code, 1, stderr);
+    assert.match(stderr, /or one which looks the same/);
+  }
+  assert.deepEqual(await groups(), {});
+
+  await vwsmAdmin(alice, ["give-access", org.id, project, "--group", "Developers\\u{2800}"]);
+  await vwsmAdmin(alice, ["give-access", org.id, project, "--group", "\\u{44}evelopers", "--write"]);
+  await vwsmAdmin(alice, ["give-access", org.id, project, "--group", "Zoe\\u{308}"]);
+  await vwsmAdmin(alice, ["give-access", org.id, project, "--group", "\\u{5a}o\u00eb", "--write"]);
+  assert.deepEqual(await groups(), { [blank]: "read", [group]: "write", [decomposed]: "read", [composed]: "write" });
+
+  const listed = await vwsmAdmin(alice, ["list-access", org.id, project]);
+  const printed = listed.trim().split("\n").map((line) => line.split("  ")[1]);
+  assert.equal(new Set(printed).size, 4, listed);
+  assert.ok(printed.includes("Developers\\u{2800}") && printed.includes("Zoe\\u{308}"), listed);
 });

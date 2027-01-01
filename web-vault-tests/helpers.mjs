@@ -306,16 +306,20 @@ class Org {
 
   /**
    * Replaces all entries of the project. Without `version`, whatever is there. `expectedNames` has for some ids of members
-   * or groups the email or name which they were chosen by, which the server then compares.
+   * or groups the email or name which they were chosen by, which the server then compares. `removed` has the same for
+   * the ones which are taken away, which changes nothing about what is written.
    */
-  async setAccess(projectId, { members = {}, groups = {} } = {}, version, expectedNames = {}) {
+  async setAccess(projectId, { members = {}, groups = {} } = {}, version, expectedNames = {}, removed = {}) {
     const requests = (levels) =>
       Object.entries(levels).map(([grantedId, level]) => ({
         grantedId, read: true, write: level === "write", expectedName: expectedNames[grantedId],
       }));
+    const removals = (names) => names && Object.entries(names).map(([grantedId, expectedName]) => ({ grantedId, expectedName }));
     await this.owner.put(`api/projects/${projectId}/granted-policies`, {
       userGrantedPolicyRequests: requests(members),
       groupGrantedPolicyRequests: requests(groups),
+      userRemovedPolicyRequests: removals(removed.members),
+      groupRemovedPolicyRequests: removals(removed.groups),
       lastKnownAccessVersion: version,
     });
   }
@@ -325,8 +329,9 @@ class Org {
     await this.#changeAccess(projectId, who, level, expectedName);
   }
 
-  async takeAccess(projectId, who) {
-    await this.#changeAccess(projectId, who, null);
+  /** With `expectedName` the server only takes it away if the member or group still has that email or name. */
+  async takeAccess(projectId, who, expectedName) {
+    await this.#changeAccess(projectId, who, null, expectedName);
   }
 
   async #changeAccess(projectId, { member, group }, level, expectedName) {
@@ -337,7 +342,11 @@ class Org {
     if ((list[id] ?? null) === level) return;
     if (level) list[id] = level;
     else delete list[id];
-    await this.setAccess(projectId, access, version, { [id]: expectedName });
+    const removed = !level && expectedName !== undefined;
+    await this.setAccess(
+      projectId, access, version, { [id]: expectedName },
+      removed ? { [member === undefined ? "groups" : "members"]: { [id]: expectedName } } : {},
+    );
   }
 
   // Secrets as the server sends them and changes of them, for whoever `owner` is
@@ -497,7 +506,7 @@ export async function machineLogin(token) {
 
 let beforeForward = null;
 
-/** Runs `hook` with method and path of each request of vwsm before it reaches the server. `null` ends that. */
+/** Runs `hook` with method, path and body of each request of vwsm before it reaches the server. `null` ends that. */
 export const onVwsmRequest = (hook) => (beforeForward = hook);
 
 /** vwsm doesn't trust the certificate of the test, but it takes HTTP on this computer. So this passes it on. */
@@ -505,7 +514,7 @@ const forwarder = createServer(async (incoming, outgoing) => {
   const { method, headers, url } = incoming;
   const body = Buffer.concat(await incoming.toArray());
   try {
-    await beforeForward?.(method, url);
+    await beforeForward?.(method, url, body.toString());
   } catch (error) {
     console.error(error);
     return outgoing.destroy();

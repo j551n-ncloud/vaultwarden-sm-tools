@@ -4,10 +4,10 @@
 use std::collections::HashSet;
 
 use anyhow::{Result, bail};
-use icu_normalizer::DecomposingNormalizerBorrowed;
+use icu_normalizer::{ComposingNormalizerBorrowed, DecomposingNormalizerBorrowed};
 use icu_properties::{
     CodePointMapData, CodePointSetData,
-    props::{GeneralCategory, VariationSelector},
+    props::{DefaultIgnorableCodePoint, GeneralCategory, VariationSelector},
 };
 
 use crate::api::{Secret, SecretList};
@@ -35,26 +35,134 @@ pub fn printable(name: &str) -> String {
     name.chars().filter(|c| !is_hidden(*c)).collect()
 }
 
+/// Characters which look like a space or like nothing, though they are not spaces: the hidden ones, the other ignorable
+/// ones, some blank symbols and fillers, and those without a picture of their own.
+fn is_blank(c: char) -> bool {
+    let category = CodePointMapData::<GeneralCategory>::new();
+    is_hidden(c)
+        || CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
+        || matches!(category.get(c), GeneralCategory::Unassigned | GeneralCategory::PrivateUse)
+        || matches!(c, '\u{2800}' | '\u{16fe4}' | '\u{1d159}')
+}
+
 /// For names which decide who gets access, where two of them must never look the same: what can't be seen is written
 /// out, like `\u{200b}`, instead of being left out. Also other spaces than the plain one, and one of those at an end.
+/// In a name which isn't composed (NFC), every character beyond ASCII is written out, since `ë` and `e` with two dots
+/// look the same. [`unescaped`] reads it back.
 pub fn visible(name: &str) -> String {
+    let composed = ComposingNormalizerBorrowed::new_nfc().normalize(name) == name;
+    let category = CodePointMapData::<GeneralCategory>::new();
     let last = name.chars().count().saturating_sub(1);
     name.chars()
         .enumerate()
         .map(|(i, c)| {
             let odd_space = c.is_whitespace() && (c != ' ' || i == 0 || i == last);
-            if c == '\\' || odd_space || is_hidden(c) {
+            // A mark at the start would sit on whatever is in front of the name
+            let loose_mark = i == 0
+                && matches!(
+                    category.get(c),
+                    GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark
+                );
+            if c == '\\' {
                 // A backslash as well, so that a name can't pass for the written out form of another one
-                if c == '\\' {
-                    "\\\\".to_owned()
-                } else {
-                    c.escape_unicode().to_string()
-                }
+                "\\\\".to_owned()
+            } else if odd_space || loose_mark || is_blank(c) || (!composed && !c.is_ascii()) {
+                c.escape_unicode().to_string()
             } else {
                 c.to_string()
             }
         })
         .collect()
+}
+
+/// The name which [`visible`] wrote out. `None` for a text which isn't written like that.
+fn unescaped(text: &str) -> Option<String> {
+    let mut name = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('\\') {
+        name.push_str(before);
+        rest = if let Some(after) = after.strip_prefix('\\') {
+            name.push('\\');
+            after
+        } else {
+            let (code, after) = after.strip_prefix("u{")?.split_once('}')?;
+            if !code.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            name.push(char::from_u32(u32::from_str_radix(code, 16).ok()?)?);
+            after
+        };
+    }
+    name.push_str(rest);
+    Some(name)
+}
+
+/// What is the same for two names which can look the same: composed and decomposed letters, other forms of a character
+/// like wide letters, invisible characters, and any kind and number of spaces.
+fn look(name: &str) -> String {
+    let spaced: String = name
+        .chars()
+        .filter_map(|c| match c {
+            // The fillers are as wide as a letter
+            '\u{115f}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{ffa0}' => Some(' '),
+            c if c.is_whitespace() => Some(' '),
+            c if is_blank(c) => None,
+            c => Some(c),
+        })
+        .collect();
+    let normalized = ComposingNormalizerBorrowed::new_nfkc().normalize(&spaced);
+    normalized.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Which of the stored names is meant.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Chosen {
+    /// The index of the only one
+    One(usize),
+    /// No stored name is it. How to name those which only look like it
+    Missing(Vec<String>),
+    /// More than one is or looks like it. How to name each of them
+    Several(Vec<String>),
+}
+
+/// Finds the name given on the command line. Only a name which is stored like that counts, never one which only looks
+/// the same. If there is such a look-alike too, the plain text isn't enough: the name has to be given with codes, like
+/// [`visible`] writes it. With `any_case` upper and lower case don't matter, as for emails.
+pub(crate) fn choose(stored: &[&str], wanted: &str, any_case: bool) -> Chosen {
+    let fold = |name: &str| {
+        if any_case {
+            name.to_lowercase()
+        } else {
+            name.to_owned()
+        }
+    };
+    let decoded = unescaped(wanted).filter(|name| name != wanted);
+    let is_it = |name: &str| {
+        let name = fold(name);
+        name == fold(wanted) || decoded.as_deref().is_some_and(|decoded| name == fold(decoded))
+    };
+    let exact: Vec<usize> = (0..stored.len()).filter(|&i| is_it(stored[i])).collect();
+    let looks = fold(&look(decoded.as_deref().unwrap_or(wanted)));
+    // With codes the name is said exactly, so its look-alikes don't matter
+    let alike: Vec<usize> = (0..stored.len())
+        .filter(|&i| exact.contains(&i) || (decoded.is_none() || exact.is_empty()) && fold(&look(stored[i])) == looks)
+        .collect();
+    let spelled = || alike.iter().map(|&i| spelled(stored[i])).collect();
+    match (exact.as_slice(), alike.len()) {
+        ([], _) => Chosen::Missing(spelled()),
+        (&[one], 1) => Chosen::One(one),
+        _ => Chosen::Several(spelled()),
+    }
+}
+
+/// [`visible`], with at least one code, so that it says exactly this name.
+fn spelled(name: &str) -> String {
+    let shown = visible(name);
+    let mut chars = shown.chars();
+    match chars.next() {
+        Some(first) if shown == name => format!("{}{}", first.escape_unicode(), chars.as_str()),
+        _ => shown,
+    }
 }
 
 /// Variables which make a shell, an interpreter or a common tool run other code, or send its traffic elsewhere. Such a
@@ -244,6 +352,68 @@ mod tests {
         assert_eq!(visible(" Ops Team "), r"\u{20}Ops Team\u{20}");
         assert_eq!(visible("Ops\u{a0}Team\u{1b}"), r"Ops\u{a0}Team\u{1b}");
         assert_eq!(visible("Zoë@example.com"), "Zoë@example.com");
+    }
+
+    /// Composed and decomposed letters, spaces at the end, and blank or invisible characters.
+    const ALIKE: [(&str, &str); 9] = [
+        ("Zo\u{eb}", "Zoe\u{308}"),
+        ("Ops", "Ops "),
+        ("Ops", "Ops\u{2800}"),
+        ("Ops", "Ops\u{200b}"),
+        ("Ops", "Ops\u{3164}"),
+        ("Ops", "O\u{34f}ps"),
+        ("Ops Team", "Ops\u{a0}Team"),
+        ("Ops Team", "Ops\u{2800}Team"),
+        ("\u{c5}ke", "\u{212b}ke"),
+    ];
+
+    #[test]
+    fn names_which_look_the_same_are_printed_differently_and_read_back() {
+        for (a, b) in ALIKE {
+            assert_ne!(visible(a), visible(b), "{a:?} {b:?}");
+            assert_eq!(look(a), look(b), "{a:?} {b:?}");
+        }
+        assert_eq!(visible("Zoe\u{308}"), r"Zoe\u{308}");
+        assert_eq!(visible("Ops\u{2800}"), r"Ops\u{2800}");
+        assert_eq!(visible("\u{301}a"), r"\u{301}a");
+        for name in ALIKE.iter().flat_map(|&(a, b)| [a, b]).chain([r"A\B", r"A\u{41}", "", " "]) {
+            assert_eq!(unescaped(&visible(name)).as_deref(), Some(name), "{name:?}");
+            assert_eq!(unescaped(&spelled(name)).as_deref(), Some(name), "{name:?}");
+        }
+        for not_written_so in [r"A\B", r"\u{}", r"\u{110000}", r"\u{+41}", r"\u41", "\\"] {
+            assert_eq!(unescaped(not_written_so), None, "{not_written_so}");
+        }
+    }
+
+    #[test]
+    fn a_name_which_only_looks_the_same_is_never_chosen() {
+        for (a, b) in ALIKE {
+            for (wanted, other) in [(a, b), (b, a)] {
+                // Alone, the other one is not it
+                assert!(matches!(choose(&[other], wanted, false), Chosen::Missing(found) if found.len() == 1));
+                // With both, the plain name is refused, and each printed form says exactly one
+                let stored = [wanted, other, "Else"];
+                if unescaped(wanted).as_deref() == Some(wanted) {
+                    assert!(matches!(choose(&stored, wanted, false), Chosen::Several(found) if found.len() == 2));
+                }
+                assert_eq!(choose(&stored, &spelled(wanted), false), Chosen::One(0), "{wanted:?}");
+                assert_eq!(choose(&stored, &spelled(other), false), Chosen::One(1), "{other:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_is_chosen_as_it_is_stored() {
+        assert_eq!(choose(&["Ops", "ops"], "Ops", false), Chosen::One(0));
+        assert_eq!(choose(&["Ops"], "ops", false), Chosen::Missing(Vec::new()));
+        assert_eq!(choose(&["Ben@example.com"], "ben@EXAMPLE.com", true), Chosen::One(0));
+        assert!(matches!(choose(&["a@x.de", "A@x.de"], "a@x.de", true), Chosen::Several(_)));
+        // A backslash which is part of the name, as typed and as printed
+        assert_eq!(choose(&[r"A\B"], r"A\B", false), Chosen::One(0));
+        assert_eq!(choose(&[r"A\B"], r"A\\B", false), Chosen::One(0));
+        // Both readings are there
+        assert!(matches!(choose(&[r"A\\B", r"A\B"], r"A\\B", false), Chosen::Several(_)));
+        assert_eq!(choose(&[r"A\\B", r"A\B"], r"A\\\\B", false), Chosen::One(0));
     }
 
     #[test]

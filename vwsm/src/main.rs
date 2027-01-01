@@ -286,10 +286,10 @@ enum AdminCommand {
 #[derive(Args)]
 #[group(required = true, multiple = false)]
 struct Who {
-    /// Email address of a member of the organization
+    /// Email address of a member of the organization, as written or as list-access prints it
     #[arg(long, value_name = "EMAIL")]
     member: Option<String>,
-    /// Exact name of a group of the organization
+    /// Exact name of a group of the organization, or as list-access prints it
     #[arg(long, value_name = "NAME")]
     group: Option<String>,
 }

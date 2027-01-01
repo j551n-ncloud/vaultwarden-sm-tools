@@ -21,7 +21,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::{
-    certificate, collection,
+    certificate, collection, names,
     state::{Session, Store},
     token::{AccessToken, Seed},
 };
@@ -691,24 +691,33 @@ impl UserSession {
         data(&list)?.iter().map(|g| Ok((text(g, "id")?.to_owned(), text(g, "name")?.to_owned()))).collect()
     }
 
-    /// The id, and the name as the server has it. Emails are compared without case, group names exactly.
+    /// The id, and the name as the server has it. Emails are compared without case, group names exactly, see
+    /// [`names::choose`] for names which look the same.
     fn grantee_entry(&self, org: &Org, grantee: Grantee) -> Result<(String, String)> {
         let all = match grantee {
             Grantee::Member(_) => self.members(org)?,
             Grantee::Group(_) => self.groups(org)?,
         };
-        let wanted = |other: &str| match grantee {
-            Grantee::Member(email) => other.to_lowercase() == email.to_lowercase(),
-            Grantee::Group(name) => other == name,
+        let (kind, called, wanted) = match grantee {
+            Grantee::Member(email) => ("member", "email", email),
+            Grantee::Group(name) => ("group", "name", name),
         };
-        let mut found = all.into_iter().filter(|(_, other)| wanted(other));
-        match (found.next(), found.next(), grantee) {
-            (Some(entry), None, _) => Ok(entry),
-            (Some(_), Some(_), Grantee::Group(name)) => bail!("More than one group has the name {name}"),
-            (Some(_), Some(_), Grantee::Member(email)) => bail!("More than one member has the email {email}"),
-            (None, _, Grantee::Member(email)) => bail!("There is no member {email} in the organization {}", org.id),
-            (None, _, Grantee::Group(name)) => {
-                bail!("There is no group {name} in the organization {}, or groups are off", org.id)
+        let stored: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
+        match names::choose(&stored, wanted, matches!(grantee, Grantee::Member(_))) {
+            names::Chosen::One(at) => Ok(all[at].clone()),
+            names::Chosen::Several(found) => bail!(
+                "More than one {kind} has the {called} {wanted}, or one which looks the same. Give one of these: {}",
+                found.join(", ")
+            ),
+            names::Chosen::Missing(alike) => {
+                let mut message = format!("There is no {kind} {wanted} in the organization {}", org.id);
+                if matches!(grantee, Grantee::Group(_)) {
+                    message.push_str(", or groups are off");
+                }
+                if !alike.is_empty() {
+                    message.push_str(&format!(". Names which only look like it: {}", alike.join(", ")));
+                }
+                bail!(message)
             }
         }
     }
@@ -743,8 +752,16 @@ impl UserSession {
             }
             entries.retain(|(other, _)| *other != id);
             entries.extend(write.map(|write| (id.clone(), write)));
-            // A removed entry is not sent, so there is no name to check for it
-            match self.client.put(&path, &access.request(&id, &name)) {
+            let mut body = access.request(&id, &name);
+            // A removed entry is not among the others, so what is taken away is said, with the name it was chosen by
+            if write.is_none() {
+                let removed = match grantee {
+                    Grantee::Member(_) => "userRemovedPolicyRequests",
+                    Grantee::Group(_) => "groupRemovedPolicyRequests",
+                };
+                body[removed] = json!([{ "grantedId": id, "expectedName": name }]);
+            }
+            match self.client.put(&path, &body) {
                 Err(error) if is_conflict(&error) => {
                     if first.is_some() {
                         return Err(error.context(CHANGED));
@@ -1971,6 +1988,41 @@ mod tests {
         ]);
         user(client).set_access(&org(), "p", Grantee::Group("Ops"), None).unwrap();
         assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn what_is_taken_away_is_named_and_a_conflict_about_it_ends_if_the_name_means_another_one() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let given = http("200 OK", "", &entries(&[("m", true)], &[("1", true)], "v1"));
+        let groups = http("200 OK", "", &json!({ "data": [{ "id": "1", "name": "Ops" }] }));
+        let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
+        let done = http("200 OK", "", &entries(&[], &[], "v2"));
+        let members = http("200 OK", "", &json!({ "data": [{ "id": "m", "email": "ben@example.com" }] }));
+        for (grantee, list, removed, expected) in [
+            (Grantee::Group("Ops"), groups.clone(), "groupRemovedPolicyRequests", ("1", "Ops")),
+            (Grantee::Member("BEN@example.com"), members, "userRemovedPolicyRequests", ("m", "ben@example.com")),
+        ] {
+            let (client, server) = answers(vec![http("200 OK", "", &projects), given.clone(), list, done.clone()]);
+            user(client).set_access(&org(), "p", grantee, None).unwrap();
+            let body = server.join().unwrap().remove(3).1;
+            assert_eq!(body[removed], json!([{ "grantedId": expected.0, "expectedName": expected.1 }]));
+            assert!(!body["userGrantedPolicyRequests"].to_string().contains("expectedName"));
+            assert!(!body["groupGrantedPolicyRequests"].to_string().contains("expectedName"));
+        }
+
+        // Renamed, and another one has the name now
+        let renamed = json!({ "data": [{ "id": "1", "name": "Contractors" }, { "id": "2", "name": "Ops" }] });
+        let (client, server) = answers(vec![
+            http("200 OK", "", &projects),
+            given.clone(),
+            groups,
+            conflict,
+            given,
+            http("200 OK", "", &renamed),
+        ]);
+        let error = user(client).set_access(&org(), "p", Grantee::Group("Ops"), None).unwrap_err().to_string();
+        assert!(error.starts_with("The members or groups changed"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 6);
     }
 
     #[test]
