@@ -1834,8 +1834,36 @@ fn a_collection_with_the_collections_inside_it_becomes_connected_secrets() {
     let c = admin.client.post(&collections, &body).unwrap()["id"].as_str().unwrap().to_owned();
     entry("third", &[&c]);
     let created = stdout(&connect("Top", &["--nested", "--yes"]));
-    assert!(created.contains("\nMachine accounts with access: ci\nProjects created: 1.\n"), "{created}");
+    assert!(created.contains("\nMachine accounts with access to Top/c: ci\nProjects created: 1.\n"), "{created}");
     assert_eq!(access(&admin, org, &machine), granted(&[("Top", true), ("Top/c", true)]));
+
+    // Parent and child in one run: the child takes over what the parent just got
+    let outer = admin.create_project(org, "Outer").unwrap();
+    let outer_machine = admin.create_machine(org, "outer", &[(&outer, false)]).unwrap();
+    for (collection, name) in [("Deep", "fourth"), ("Deep/child", "fifth")] {
+        let body = json!({ "name": encrypt(collection, &org.key).unwrap(), "users": [], "groups": [] });
+        let created = admin.client.post(&collections, &body).unwrap()["id"].as_str().unwrap().to_owned();
+        entry(name, &[&created]);
+    }
+    let args = ["connect-collection", org.id.as_str(), "Deep", "Outer/Deep", "--nested", "--yes"];
+    let created = stdout(&vwsm_admin(&email, &args));
+    assert!(created.contains("\nMachine accounts with access to Outer/Deep: outer\n"), "{created}");
+    assert!(created.contains("\nMachine accounts with access to Outer/Deep/child: outer\n"), "{created}");
+    let all = [("Outer", false), ("Outer/Deep", false), ("Outer/Deep/child", false)];
+    assert_eq!(access(&admin, org, &outer_machine), granted(&all));
+
+    // An id whose name can't be read doesn't become part of the names of new projects
+    let sealed = encrypt("unreadable", &SymmetricCryptoKey::make(SymmetricKeyAlgorithm::Aes256CbcHmac)).unwrap();
+    let path = format!("/api/organizations/{}/projects", org.id);
+    let broken = admin.client.post(&path, &json!({ "name": sealed })).unwrap()["id"].as_str().unwrap().to_owned();
+    let before = secrets().len();
+    let output = connect(&broken, &["--nested", "--yes"]);
+    assert!(!output.status.success() && output.stdout.is_empty());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.starts_with(&format!("Error: The name of the project {broken} can't be read")), "{error}");
+    assert_eq!(secrets().len(), before);
+    let count = admin.client.get(&path).unwrap()["data"].as_array().unwrap().len();
+    assert_eq!(count, 8);
 }
 
 /// The projects a machine account has access to, by name, with whether it may write.
@@ -1887,10 +1915,24 @@ fn a_project_inside_another_takes_over_its_machine_accounts() {
     let all = [("Apps", true), ("Apps/a", true), ("Apps/a/b", true)];
     assert_eq!(access(&admin, org, &writer), granted(&all));
 
+    let reader = create("reader", &["--nested"]);
+    let reader = reader.lines().last().unwrap();
+    let read_only = [("Apps", false), ("Apps/a", false), ("Apps/a/b", false)];
+    assert_eq!(access(&admin, org, reader), granted(&read_only));
+    admin.delete_machine(reader).unwrap();
+    // Read for one project, write for its parent
+    let ids = list_projects(&admin.client, org).unwrap();
+    let project_id = |name: &str| ids.iter().find(|(_, other, _)| other == name).unwrap().0.clone();
+    let grants = [(apps.as_str(), true), (&project_id("Apps/a"), false)];
+    let mixed = admin.create_machine(org, "zmixed", &grants).unwrap();
+
     // A new project takes over from its parent, with the same permission, and stdout stays the id
     let output = vwsm_admin(&email, &["create-project", &org.id, "Apps/new"]);
     let new = id(&stdout(&output));
-    assert_eq!(String::from_utf8(output.stderr).unwrap(), "Machine accounts with access: plain, writer\n");
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "Machine accounts with access: plain, writer, zmixed\n");
+    // The read stays read
+    assert_eq!(access(&admin, org, &mixed), granted(&[("Apps", true), ("Apps/a", false), ("Apps/new", true)]));
+    admin.delete_machine(&mixed).unwrap();
     assert_eq!(access(&admin, org, &plain), granted(&[("Apps", false), ("Apps/new", false)]));
     let with_new = [&all[..], &[("Apps/new", true)]].concat();
     assert_eq!(access(&admin, org, &writer), granted(&with_new));
@@ -1921,6 +1963,45 @@ fn a_project_inside_another_takes_over_its_machine_accounts() {
     assert_eq!(rename(&new.to_string(), "Apps/a/moved"), "");
     // Not its own parent
     assert_eq!(rename(&apps, "Apps/self"), "");
+}
+
+/// The server takes 500 projects for a machine account, so one which has that many can't get another one.
+#[test]
+#[ignore = "needs a server"]
+fn a_machine_account_which_cannot_get_a_new_project_is_named() {
+    let (email, admin) = sign_up("quentin");
+    let org = &admin.orgs[0];
+    let mut projects = vec![admin.create_project(org, "Full").unwrap()];
+    projects.extend((1..500).map(|number| admin.create_project(org, &format!("other{number}")).unwrap()));
+    let grants: Vec<_> = projects.iter().map(|id| (id.as_str(), false)).collect();
+    admin.create_machine(org, "full", &grants).unwrap();
+
+    let output = vwsm_admin(&email, &["create-project", &org.id, "Full/new"]);
+    assert!(!output.status.success());
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(printed.lines().count(), 1);
+    id(&printed);
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Error: full did not get access to Full/new: "), "{error}");
+    assert!(error.contains("Add it to these, which have the parent: full."), "{error}");
+
+    let collections = format!("/api/organizations/{}/collections", org.id);
+    for (collection, name) in [("Col", "first"), ("Col/child", "second")] {
+        let body = json!({ "name": encrypt(collection, &org.key).unwrap(), "users": [], "groups": [] });
+        let created = admin.client.post(&collections, &body).unwrap()["id"].as_str().unwrap().to_owned();
+        let entry = Entry::create(&admin, org, "password", false);
+        let mut body = entry.body("password");
+        body["name"] = entry.seal(name).into();
+        let body = json!({ "cipher": body, "collectionIds": [created] });
+        admin.client.post("/api/ciphers/create", &body).unwrap();
+    }
+    let args = ["connect-collection", org.id.as_str(), "Col", "Full/Col", "--nested", "--yes"];
+    let output = vwsm_admin(&email, &args);
+    assert!(!output.status.success());
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(printed.ends_with("Projects created: 2.\nSecrets created: 2. Values left out: 0.\n"), "{printed}");
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("Error: full also needs these projects inside: Full/Col/child\n"), "{error}");
 }
 
 /// Not a real certificate: only the parts around its `notAfter`, which is all that vwsm reads.

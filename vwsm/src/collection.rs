@@ -90,9 +90,9 @@ pub fn projects_inside<'a>(parent: &str, all: &'a [(String, Option<String>)]) ->
     inside
 }
 
-/// The parent of a project with this name: the one with the longest name which it is inside. More than one id only if
-/// several projects have that name.
-pub fn parents<'a>(name: &str, all: &'a [(String, Option<String>)]) -> Vec<&'a str> {
+/// The parent of a project with this name: the one with the longest name which it is inside. None if several projects
+/// have that name, and then not one with a shorter name either: giving too little is the safe side.
+pub fn parent<'a>(name: &str, all: &'a [(String, Option<String>)]) -> Option<&'a str> {
     let around: Vec<_> = all
         .iter()
         .filter_map(|(id, other)| Some((id.as_str(), other.as_deref()?)))
@@ -100,7 +100,11 @@ pub fn parents<'a>(name: &str, all: &'a [(String, Option<String>)]) -> Vec<&'a s
         .map(|(id, other)| (id, other.trim_matches('/').len()))
         .collect();
     let longest = around.iter().map(|&(_, len)| len).max();
-    around.into_iter().filter(|&(_, len)| Some(len) == longest).map(|(id, _)| id).collect()
+    let mut longest = around.into_iter().filter(|&(_, len)| Some(len) == longest);
+    match (longest.next(), longest.next()) {
+        (Some((id, _)), None) => Some(id),
+        _ => None,
+    }
 }
 
 /// What is connected already, and which names are taken.
@@ -568,16 +572,21 @@ mod tests {
             named("5", None),
             named("6", Some("twice")),
             named("7", Some("/twice/")),
+            named("8", Some("Apps/double")),
+            named("9", Some("Apps/double")),
         ];
-        assert_eq!(parents("Apps/a/b/c", &all), ["3"]);
-        assert_eq!(parents("Apps/a/new", &all), ["2"]);
+        assert_eq!(parent("Apps/a/b/c", &all), Some("3"));
+        assert_eq!(parent("Apps/a/new", &all), Some("2"));
         // The level in between doesn't have to exist
-        assert_eq!(parents("Apps/x/y", &all), ["1"]);
-        assert_eq!(parents("twice/a", &all), ["6", "7"]);
-        for name in ["Apps", "Apps3/a", "apps/a", ""] {
-            assert!(parents(name, &all).is_empty(), "{name:?}");
+        assert_eq!(parent("Apps/x/y", &all), Some("1"));
+        // Two with one name are no parent, and Apps doesn't stand in for them
+        for name in ["twice/a", "Apps/double/a", "Apps", "Apps3/a", "apps/a", ""] {
+            assert_eq!(parent(name, &all), None, "{name:?}");
         }
-        assert_eq!(projects_inside("Apps", &all), [("2", "Apps/a"), ("3", "Apps/a/b")]);
+        assert_eq!(
+            projects_inside("Apps", &all),
+            [("2", "Apps/a"), ("3", "Apps/a/b"), ("8", "Apps/double"), ("9", "Apps/double")]
+        );
         assert!(projects_inside("Apps2", &all).is_empty());
     }
 

@@ -86,7 +86,7 @@ Project `Apps/grafana` is inside project `Apps`, because its name is `Apps`, a `
 This also applies to deeper levels: `Apps/a/b` is inside `Apps` and inside `Apps/a`.
 Upper and lower case count. The tool ignores a `/` at the start and at the end of a name.
 The parent of a project is the project with the longest name that the project is inside.
-If two projects have that name, both are the parent.
+If two or more projects have that name, the project has no parent. It takes over no machine account.
 A project with a name that the tool cannot decrypt is not inside another project and has no project inside it.
 
 The server checks each access entry separately. Thus the tool adds one entry for each project.
@@ -110,13 +110,31 @@ WARNING: The machine accounts of the parent can read all secrets that you add to
 
 Each machine account with access to the parent gets the same permission for the new project.
 The tool prints `Machine accounts with access: <names>` on stderr. The output on stdout is the ID only.
-`connect-collection --nested` does the same for each project that it creates. It prints this line on stdout.
+`connect-collection --nested` does the same for each project that it creates.
+It prints `Machine accounts with access to <project>: <names>` on stdout.
 
-If the tool cannot give access to a machine account, the project stays.
-The error shows the machine accounts without access, and the command fails.
+If the tool cannot give access to all machine accounts, the project stays and the command fails.
+The error can show two groups of machine accounts.
+
+For the machine accounts that have the parent:
 
 1. Open the web vault.
-2. Add the project to these machine accounts.
+2. Add the new project to each of these machine accounts.
+
+For the machine accounts that the tool could not check:
+
+CAUTION: Some of these machine accounts possibly have no access to the parent. Do not give them access without a check.
+
+1. Open the web vault.
+2. Open each of these machine accounts.
+3. Make sure that it has the parent.
+4. Only then add the new project, with the same permission as the parent.
+
+`connect-collection --nested` can create projects inside a project that has missing access.
+The error then also shows these projects. Do the same check and add them.
+
+If the tool cannot load the list of projects, it cannot know the parent.
+Look in the web vault for a parent of the new project, and for its machine accounts.
 
 #### Rename a project
 

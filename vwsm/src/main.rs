@@ -2,7 +2,7 @@
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{IsTerminal, Write},
     process::ExitCode,
 };
@@ -14,9 +14,9 @@ use serde_json::Value;
 use uuid::Uuid;
 use vwsm::{
     api::{
-        MAX_EVENTS, MachineSession, Org, SecretList, UserSession, Vault, create_connected_secret, create_secret,
-        delete_secret, edit_secret, format_expiry, get_value, list_projects, list_secrets, list_versions,
-        restore_version,
+        MAX_EVENTS, MachineSession, Org, SecretList, TakenOver, UserSession, Vault, create_connected_secret,
+        create_secret, delete_secret, edit_secret, format_expiry, get_value, list_projects, list_secrets,
+        list_versions, restore_version,
     },
     collection::{self, Field},
     names::{printable, select},
@@ -495,11 +495,17 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
         } => {
             let org = session.org(&org.to_string())?;
             let id = session.create_project(org, name)?;
-            // On stderr, so that stdout stays the id alone
-            let shared = take_over_access(&session, org, &id, name, warn);
+            let taken = take_over_access(&session, org, &id, name);
             // Also after an error, since the project exists
             out(&id);
-            shared?;
+            let taken = taken?;
+            // On stderr, so that stdout stays the id alone
+            if !taken.given.is_empty() {
+                warn(&format!("Machine accounts with access: {}", taken.given.join(", ")));
+            }
+            if let Some(message) = missing_access(name, &taken) {
+                bail!(message)
+            }
         }
         AdminCommand::ListProjects {
             org,
@@ -651,22 +657,71 @@ fn create_nested_machine(session: &UserSession, org: &Org, project: &str, name: 
     Ok(())
 }
 
-/// For a project which was just created. It stays also if this fails.
-fn take_over_access(session: &UserSession, org: &Org, id: &str, name: &str, line: fn(&str)) -> Result<()> {
-    let taken = session.take_over_access(org, id, name).with_context(|| {
-        format!("The project {name} was created, but the machine accounts of its parent did not get access")
-    })?;
-    if !taken.given.is_empty() {
-        line(&format!("Machine accounts with access: {}", taken.given.join(", ")));
-    }
-    if taken.failed.is_empty() {
-        return Ok(());
-    }
+/// For a project which was just created. It stays also if this fails. Says why for each account without access.
+fn take_over_access(session: &UserSession, org: &Org, id: &str, name: &str) -> Result<TakenOver> {
+    let taken = session
+        .take_over_access(org, id, name)
+        .with_context(|| format!("The project {name} was created, but access was not given"))?;
     for (account, error) in &taken.failed {
-        warn(&format!("Error: {account} did not get access: {error:#}"));
+        warn(&format!("Error: {account} did not get access to {name}: {error:#}"));
     }
-    let names: Vec<_> = taken.failed.into_iter().map(|(account, _)| account).collect();
-    bail!("The project {name} was created, but these machine accounts did not get access: {}", names.join(", "))
+    for (account, error) in &taken.unchecked {
+        warn(&format!("Error: {account} could not be checked for {name}: {error:#}"));
+    }
+    Ok(taken)
+}
+
+fn names(accounts: &[(String, anyhow::Error)]) -> String {
+    accounts.iter().map(|(account, _)| account.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// What to do about a new project, or `None` if nothing is missing. An account which could not be checked may never
+/// have had the parent, so it must not be told to get the project without a look.
+fn missing_access(name: &str, taken: &TakenOver) -> Option<String> {
+    if taken.failed.is_empty() && taken.unchecked.is_empty() {
+        return None;
+    }
+    let mut message = format!("The project {name} was created, but not all machine accounts were given access.");
+    if !taken.failed.is_empty() {
+        message += &format!(" Add it to these, which have the parent: {}.", names(&taken.failed));
+    }
+    if !taken.unchecked.is_empty() {
+        message += &format!(
+            " These could not be checked, look whether each has the parent before you add it: {}.",
+            names(&taken.unchecked)
+        );
+    }
+    Some(message)
+}
+
+/// An account without access to a new project gets none for the projects inside it which the same run creates after
+/// that, without an error there. So they are named with it, once. `taken` is in the order of creation.
+fn missing_inside(taken: &[(String, TakenOver)]) -> Vec<String> {
+    let mut missing: BTreeMap<(&str, bool), BTreeSet<&str>> = BTreeMap::new();
+    for (at, (name, parent)) in taken.iter().enumerate() {
+        for (accounts, has_parent) in [(&parent.failed, true), (&parent.unchecked, false)] {
+            for (account, _) in accounts {
+                let inside = taken[at + 1..]
+                    .iter()
+                    .filter(|(other, taken)| collection::project_inside(other, name) && !taken.given.contains(account));
+                for (other, _) in inside {
+                    missing.entry((account, has_parent)).or_default().insert(other);
+                }
+            }
+        }
+    }
+    missing
+        .into_iter()
+        .map(|((account, has_parent), projects)| {
+            let projects = projects.into_iter().collect::<Vec<_>>().join(", ");
+            let when = if has_parent {
+                "also needs"
+            } else {
+                "could not be checked. If it has the parent, it also needs"
+            };
+            format!("{account} {when} these projects inside: {projects}")
+        })
+        .collect()
 }
 
 /// Gives no access, only says which machine accounts of a new parent are missing.
@@ -676,13 +731,13 @@ fn rename_project(session: &UserSession, org: &str, project: &str, name: &str) -
     // It can't be its own parent
     let own = projects.iter().position(|(id, _)| id == project).map(|at| projects.remove(at));
     session.rename_project(org, project, name)?;
-    let before = own.and_then(|(_, name)| name).map(|name| collection::parents(&name, &projects)).unwrap_or_default();
-    let parents = collection::parents(name, &projects);
-    if parents.is_empty() || parents == before {
+    let before = own.and_then(|(_, name)| name).and_then(|name| collection::parent(&name, &projects));
+    let parent = collection::parent(name, &projects);
+    let Some(parent) = parent.filter(|_| parent != before) else {
         return Ok(());
-    }
+    };
     // The project is renamed already, so this is no reason to fail
-    match session.accounts_without(org, project, &parents) {
+    match session.accounts_without(org, project, parent) {
         Ok(accounts) if accounts.is_empty() => {}
         Ok(accounts) => warn(&format!(
             "Hint: these machine accounts of the new parent have no access to the project: {}",
@@ -751,11 +806,14 @@ fn connect_collection(
     } else {
         Some(collection::find("project", source.1, &projects)?)
     };
-    let project_name = projects
-        .iter()
-        .find(|(id, _)| Some(id) == project.as_ref())
-        .and_then(|(_, name)| name.as_deref())
-        .unwrap_or(source.1);
+    let found = projects.iter().find(|(id, _)| Some(id) == project.as_ref());
+    // The projects inside get their names from this one, and the id must not stand in for it
+    if let Some((id, None)) = found
+        && nested
+    {
+        bail!("The name of the project {id} can't be read, so --nested can't name the projects inside it")
+    }
+    let project_name = found.and_then(|(_, name)| name.as_deref()).unwrap_or(source.1);
 
     // Each collection of the run with the name of its project, the given one first
     let collection_name = collections.iter().find(|(id, _)| *id == collection).and_then(|(_, name)| name.as_deref());
@@ -820,14 +878,21 @@ fn connect_collection(
     }
 
     // Created at the first call, and only tried once
-    let mut unshared = Vec::new();
+    let mut shared = Vec::new();
+    let mut unchecked = Vec::new();
     let mut project_id = |name: &str| {
         let id = needed.get_mut(name).expect("Each project with a secret is needed");
         id.get_or_insert_with(|| {
             let id = session.create_project(org, name).map_err(|error| format!("{error:#}"))?;
             // Its secrets are created all the same
-            if let Err(error) = take_over_access(session, org, &id, name, out) {
-                unshared.push(format!("{error:#}"));
+            match take_over_access(session, org, &id, name) {
+                Ok(taken) => {
+                    if !taken.given.is_empty() {
+                        out(&format!("Machine accounts with access to {name}: {}", taken.given.join(", ")));
+                    }
+                    shared.push((name.to_owned(), taken));
+                }
+                Err(error) => unchecked.push(format!("{error:#}")),
             }
             Ok(id)
         })
@@ -857,14 +922,16 @@ fn connect_collection(
         out(&format!("Projects created: {}.", to_create - failed));
     }
     out(&format!("Secrets created: {}. Values left out: {left_out}.", new.len() - refused));
-    for error in &unshared {
+    let mut unshared = unchecked;
+    unshared.extend(shared.iter().filter_map(|(name, taken)| missing_access(name, taken)));
+    for error in unshared.iter().chain(&missing_inside(&shared)) {
         warn(&format!("Error: {error}"));
     }
     if refused > 0 {
         bail!("Secrets not created: {refused}")
     }
     if !unshared.is_empty() {
-        bail!("Projects without access for all machine accounts of the parent: {}", unshared.len())
+        bail!("Projects for which not all access was given: {}", unshared.len())
     }
     Ok(())
 }
@@ -874,4 +941,49 @@ fn read_value(exact: bool) -> Result<String> {
         return value::read(std::io::stdin().lock(), exact);
     }
     value::prompt()
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::anyhow;
+
+    use super::*;
+
+    fn taken(given: &[&str], failed: &[&str], unchecked: &[&str]) -> TakenOver {
+        let with_reason = |list: &[&str]| list.iter().map(|name| ((*name).to_owned(), anyhow!("no"))).collect();
+        TakenOver {
+            given: given.iter().map(|name| (*name).to_owned()).collect(),
+            failed: with_reason(failed),
+            unchecked: with_reason(unchecked),
+        }
+    }
+
+    #[test]
+    fn only_an_account_with_the_parent_is_to_get_the_project_without_a_look() {
+        assert_eq!(missing_access("P/a", &taken(&["ci"], &[], &[])), None);
+        assert_eq!(
+            missing_access("P/a", &taken(&[], &["b"], &["c"])).unwrap(),
+            "The project P/a was created, but not all machine accounts were given access. Add it to these, which \
+             have the parent: b. These could not be checked, look whether each has the parent before you add it: c."
+        );
+        let unchecked = missing_access("P/a", &taken(&[], &[], &["c"])).unwrap();
+        assert!(!unchecked.contains("Add it to"), "{unchecked}");
+    }
+
+    #[test]
+    fn what_is_missing_inside_a_project_without_access_is_named_once() {
+        let run = [
+            ("P".to_owned(), taken(&["ok"], &["b"], &["c"])),
+            ("P/a".to_owned(), taken(&["ok"], &[], &[])),
+            ("P/a/x".to_owned(), taken(&["ok", "c"], &[], &[])),
+            ("P2".to_owned(), taken(&[], &[], &[])),
+        ];
+        assert_eq!(
+            missing_inside(&run),
+            [
+                "b also needs these projects inside: P/a, P/a/x",
+                "c could not be checked. If it has the parent, it also needs these projects inside: P/a",
+            ]
+        );
+    }
 }

@@ -585,30 +585,32 @@ impl UserSession {
 
     /// For a new project: each machine account with access to its parent gets the same permission for it.
     pub fn take_over_access(&self, org: &Org, project: &str, name: &str) -> Result<TakenOver> {
-        let projects = self.projects(org)?;
-        let parents = collection::parents(name, &projects);
+        let projects = self.projects(org).context("It could not be checked whether the project has a parent")?;
         let mut taken = TakenOver::default();
-        if parents.is_empty() {
+        let Some(parent) = collection::parent(name, &projects) else {
             return Ok(taken);
-        }
-        for (id, account) in self.accounts(org)? {
-            match self.add_access(&id, &parents, project) {
+        };
+        let accounts = self.accounts(org).context(
+            "The machine accounts could not be listed, so look which of them have the parent before you add the project",
+        )?;
+        for (id, account) in accounts {
+            let mut has_parent = false;
+            match self.add_access(&id, parent, project, &mut has_parent) {
                 Ok(true) => taken.given.push(account),
                 Ok(false) => {}
-                Err(error) => taken.failed.push((account, error)),
+                Err(error) if has_parent => taken.failed.push((account, error)),
+                Err(error) => taken.unchecked.push((account, error)),
             }
         }
         Ok(taken)
     }
 
-    /// The machine accounts which have access to one of `parents` but not to `project`, by name.
-    pub fn accounts_without(&self, org: &Org, project: &str, parents: &[&str]) -> Result<Vec<String>> {
+    /// The machine accounts which have access to `parent` but not to `project`, by name.
+    pub fn accounts_without(&self, org: &Org, project: &str, parent: &str) -> Result<Vec<String>> {
         let mut without = Vec::new();
         for (id, account) in self.accounts(org)? {
             let access = policies(&self.client.get(&format!("/api/service-accounts/{id}/granted-policies"))?)?;
-            if access.iter().any(|(id, _)| parents.contains(&id.as_str()))
-                && !access.iter().any(|(id, _)| id == project)
-            {
+            if access.iter().any(|(id, _)| id == parent) && !access.iter().any(|(id, _)| id == project) {
                 without.push(account);
             }
         }
@@ -616,17 +618,18 @@ impl UserSession {
     }
 
     /// Adds `project` with the permission of the parent, and changes nothing which is there. `false` if the machine
-    /// account has no access to a parent.
-    fn add_access(&self, machine: &str, parents: &[&str], project: &str) -> Result<bool> {
+    /// account has no access to the parent. `has_parent` is set once it is known to have it, so that an error after that
+    /// is told apart from one where nobody knows.
+    fn add_access(&self, machine: &str, parent: &str, project: &str, has_parent: &mut bool) -> Result<bool> {
         let path = format!("/api/service-accounts/{machine}/granted-policies");
         let mut again = true;
         loop {
             let answer = self.client.get(&path)?;
             let access = policies(&answer)?;
-            let of_parents = access.iter().filter(|(id, _)| parents.contains(&id.as_str()));
-            let Some(write) = of_parents.map(|(_, write)| *write).max() else {
+            let Some(&(_, write)) = access.iter().find(|(id, _)| id == parent) else {
                 return Ok(false);
             };
+            *has_parent = true;
             if access.iter().any(|(id, _)| id == project) {
                 return Ok(true);
             }
@@ -771,11 +774,13 @@ fn policies(access: &Value) -> Result<Vec<(String, bool)>> {
         .collect()
 }
 
-/// The machine accounts which got access to a new project, and those which did not, with the reason.
+/// The machine accounts which got access to a new project, those which have the parent but did not get it, and those
+/// of which it isn't known whether they have the parent. The last two with the reason.
 #[derive(Default)]
 pub struct TakenOver {
     pub given: Vec<String>,
     pub failed: Vec<(String, anyhow::Error)>,
+    pub unchecked: Vec<(String, anyhow::Error)>,
 }
 
 pub struct TokenInfo {
@@ -1483,7 +1488,7 @@ mod tests {
             access("two", &[("parent", true), ("other", false)]),
             done,
         ]);
-        assert!(session(client).add_access("machine", &["parent"], "new").unwrap());
+        assert!(session(client).add_access("machine", "parent", "new", &mut false).unwrap());
         let sent = &server.join().unwrap()[3].1;
         assert_eq!(sent["lastKnownAccessVersion"], "two");
         assert_eq!(
@@ -1494,16 +1499,56 @@ mod tests {
 
         let read = || access("one", &[("parent", false)]);
         let (client, server) = answers(vec![read(), conflict.clone(), read(), conflict]);
-        let error = session(client).add_access("machine", &["parent"], "new").unwrap_err().to_string();
-        assert!(error.ends_with(": 409 changed"), "{error}");
+        let mut has_parent = false;
+        let error = session(client).add_access("machine", "parent", "new", &mut has_parent).unwrap_err().to_string();
+        assert!(error.ends_with(": 409 changed") && has_parent, "{error}");
         assert_eq!(server.join().unwrap().len(), 4);
 
         // Nothing is sent without access to the parent, or if the project is there already, whatever its permission
         for (policies, has) in [(&[("other", true)][..], false), (&[("parent", true), ("new", false)], true)] {
             let (client, server) = answers(vec![access("one", policies)]);
-            assert_eq!(session(client).add_access("machine", &["parent"], "new").unwrap(), has);
+            assert_eq!(session(client).add_access("machine", "parent", "new", &mut false).unwrap(), has);
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn an_account_which_cannot_be_read_is_not_one_which_has_the_parent() {
+        let org = org();
+        let sealed = |name: &str| encrypt(name, &org.key).unwrap();
+        let projects = json!({ "data": [{ "id": "parent", "name": sealed("P") }] });
+        let accounts = json!({ "data": [{ "id": "1", "name": sealed("a") }, { "id": "2", "name": sealed("b") }] });
+        let access = json!({
+            "grantedProjectPolicies": [{ "accessPolicy": { "grantedProjectId": "parent", "write": false } }],
+            "accessVersion": "one",
+        });
+        let broken = http("500 Internal Server Error", "", &json!({ "message": "broken" }));
+        let (client, server) = answers(vec![
+            http("200 OK", "", &projects),
+            http("200 OK", "", &accounts),
+            broken.clone(),
+            http("200 OK", "", &access),
+            broken.clone(),
+        ]);
+        let session = UserSession {
+            client,
+            orgs: Vec::new(),
+        };
+        let taken = session.take_over_access(&org, "new", "P/new").unwrap();
+        server.join().unwrap();
+        let names = |list: &[(String, anyhow::Error)]| list.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>();
+        assert_eq!((names(&taken.unchecked), names(&taken.failed)), (vec!["a".to_owned()], vec!["b".to_owned()]));
+        assert!(taken.given.is_empty());
+
+        // Without the list of projects, nothing is known about a parent
+        let (client, server) = answers(vec![broken]);
+        let session = UserSession {
+            client,
+            orgs: Vec::new(),
+        };
+        let error = format!("{:#}", session.take_over_access(&org, "new", "foo").err().unwrap());
+        assert!(error.starts_with("It could not be checked whether the project has a parent: "), "{error}");
+        server.join().unwrap();
     }
 
     #[test]
