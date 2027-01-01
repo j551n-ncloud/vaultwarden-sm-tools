@@ -10,8 +10,10 @@ const alice = await signUp("Alice", { orgs: ["Who", "Dates", "Pages", "Links", "
 const [who, dates, pages, links, changes] = alice.orgs;
 const vaultTest = vaultTests(alice);
 
-/** Who, what and on what, the newest first. */
-const events = async (page) => (await rows(main(page))).map((cells) => cells.slice(1, 4));
+/** Who, what and on what, the newest first. Also the empty cells: the switch of the organization is on nothing. */
+const events = (page) => main(page).locator("tbody tr").evaluateAll((all) => all.map((row) => [...row.cells].slice(1, 4).map((cell) => cell.innerText.trim())));
+/** The first event of every organization here, since the helpers switch it on. */
+const SWITCHED = ["Alice", "Switched the Secrets Manager on or off", ""];
 const actors = (page) => main(page).locator("tbody tr").evaluateAll((all) => all.map((row) => row.querySelector("bit-icon").className.match(/bwi-(wrench|user)/)[1]));
 
 /** As if it had happened some days ago. */
@@ -52,7 +54,7 @@ vaultTest("who did what, also to what is deleted by now", {}, async (page) => {
     ["Ansible", "Accessed secret", "KEPT"],
   ]);
   assert.deepEqual((await actors(page)).slice(0, 3), ["user", "user", "wrench"]);
-  for (const row of await rows(main(page))) assert.equal(row[4], "127.0.0.1");
+  for (const row of await rows(main(page))) assert.equal(row.at(-1), "127.0.0.1");
 
   const { secrets: trashed } = await alice.get(`api/secrets/${who.id}/trash`);
   await alice.post(`api/secrets/${who.id}/trash/empty`, trashed.map(({ id, revisionDate }) => ({ id, revisionDate })));
@@ -73,6 +75,7 @@ vaultTest("who did what, also to what is deleted by now", {}, async (page) => {
     ["Alice", "Changed access of machine account", machine],
     ["Alice", "Created machine account", machine],
     ["Alice", "Created project", project],
+    SWITCHED,
   ]);
 });
 
@@ -88,9 +91,9 @@ vaultTest("filter by date", { problems: ["console: Async submit exception: Error
     await button(main(page), "Update").click();
   };
   // The last 30 days at first
-  await eventually(targets, ["NEW"]);
+  await eventually(targets, ["NEW", ""]);
   await filter(daysFromNow(-50), null);
-  await eventually(targets, ["NEW", "OLD"]);
+  await eventually(targets, ["NEW", "", "OLD"]);
   await filter(null, daysFromNow(-35));
   await eventually(targets, ["OLD"]);
   await filter(daysFromNow(-39), daysFromNow(-35));
@@ -102,7 +105,7 @@ vaultTest("filter by date", { problems: ["console: Async submit exception: Error
   await button(main(page), "Try again").waitFor();
   assert.equal(await main(page).locator("tbody tr").count(), 0);
   await filter(daysFromNow(-50), daysFromNow(1));
-  await eventually(targets, ["NEW", "OLD"]);
+  await eventually(targets, ["NEW", "", "OLD"]);
 });
 
 vaultTest("more than 200 events come in pages", {}, async (page) => {
@@ -121,7 +124,7 @@ vaultTest("more than 200 events come in pages", {}, async (page) => {
   await field(main(page), "From").fill(daysFromNow(1));
   await field(main(page), "To").fill(daysFromNow(2));
   await more.click();
-  await eventually(targets, newestFirst);
+  await eventually(targets, [...newestFirst, ""]);
   await more.waitFor({ state: "detached" });
 
   await button(main(page), "Update").click();
