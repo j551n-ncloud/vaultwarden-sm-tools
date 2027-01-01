@@ -71,6 +71,38 @@ pub fn inside<'a>(name: &str, all: &'a [(String, Option<String>)]) -> Vec<(&'a s
     inside
 }
 
+/// Whether the project with the name `name` is inside the one with the name `parent`. Like for collections, the name
+/// goes on with a `/`, but here something has to follow it, and a `/` at the ends doesn't count, as in the project tree
+/// of the web vault.
+pub fn project_inside(name: &str, parent: &str) -> bool {
+    let rest = name.trim_matches('/').strip_prefix(parent.trim_matches('/')).and_then(|rest| rest.strip_prefix('/'));
+    rest.is_some_and(|rest| !rest.is_empty())
+}
+
+/// The projects inside the one with this name, at any depth: id and name, ordered by name.
+pub fn projects_inside<'a>(parent: &str, all: &'a [(String, Option<String>)]) -> Vec<(&'a str, &'a str)> {
+    let mut inside: Vec<_> = all
+        .iter()
+        .filter_map(|(id, name)| Some((id.as_str(), name.as_deref()?)))
+        .filter(|(_, name)| project_inside(name, parent))
+        .collect();
+    inside.sort_by_key(|&(id, name)| (name, id));
+    inside
+}
+
+/// The parent of a project with this name: the one with the longest name which it is inside. More than one id only if
+/// several projects have that name.
+pub fn parents<'a>(name: &str, all: &'a [(String, Option<String>)]) -> Vec<&'a str> {
+    let around: Vec<_> = all
+        .iter()
+        .filter_map(|(id, other)| Some((id.as_str(), other.as_deref()?)))
+        .filter(|(_, other)| project_inside(name, other))
+        .map(|(id, other)| (id, other.trim_matches('/').len()))
+        .collect();
+    let longest = around.iter().map(|&(_, len)| len).max();
+    around.into_iter().filter(|&(_, len)| Some(len) == longest).map(|(id, _)| id).collect()
+}
+
 /// What is connected already, and which names are taken.
 struct Existing {
     /// Entry, field and the name of a custom field
@@ -499,6 +531,54 @@ mod tests {
             named("8", Some("Other/Tree/a")),
         ];
         assert_eq!(inside("Tree", &all), [("6", "a"), ("5", "a/deep"), ("2", "b")]);
+    }
+
+    #[test]
+    fn a_project_is_inside_another_if_its_name_goes_on_with_a_slash() {
+        for (name, parent) in [("Apps/a", "Apps"), ("Apps/a/b", "Apps"), ("/Apps/a/", "Apps"), ("Apps/a", "//Apps//")] {
+            assert!(project_inside(name, parent), "{name:?} in {parent:?}");
+        }
+        for (name, parent) in [
+            ("Apps", "Apps"),
+            ("Apps/", "Apps"),
+            ("Apps2", "Apps"),
+            ("Apps2/a", "Apps"),
+            ("Apps/a", "Apps2"),
+            ("apps/a", "Apps"),
+            ("Other/Apps/a", "Apps"),
+            ("Apps", "Apps/a"),
+            ("Apps/a", ""),
+            ("/a", ""),
+            ("a", "/"),
+            ("", ""),
+            ("", "Apps"),
+        ] {
+            assert!(!project_inside(name, parent), "{name:?} in {parent:?}");
+        }
+    }
+
+    #[test]
+    fn the_parent_of_a_project_has_the_longest_name_around_it() {
+        let named = |id: &str, name: Option<&str>| (id.to_owned(), name.map(str::to_owned));
+        let all = [
+            named("1", Some("Apps")),
+            named("2", Some("Apps/a")),
+            named("3", Some("Apps/a/b")),
+            named("4", Some("Apps2")),
+            named("5", None),
+            named("6", Some("twice")),
+            named("7", Some("/twice/")),
+        ];
+        assert_eq!(parents("Apps/a/b/c", &all), ["3"]);
+        assert_eq!(parents("Apps/a/new", &all), ["2"]);
+        // The level in between doesn't have to exist
+        assert_eq!(parents("Apps/x/y", &all), ["1"]);
+        assert_eq!(parents("twice/a", &all), ["6", "7"]);
+        for name in ["Apps", "Apps3/a", "apps/a", ""] {
+            assert!(parents(name, &all).is_empty(), "{name:?}");
+        }
+        assert_eq!(projects_inside("Apps", &all), [("2", "Apps/a"), ("3", "Apps/a/b")]);
+        assert!(projects_inside("Apps2", &all).is_empty());
     }
 
     #[test]

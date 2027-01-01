@@ -1826,6 +1826,101 @@ fn a_collection_with_the_collections_inside_it_becomes_connected_secrets() {
     assert!(again.ends_with("Projects created: 0.\nSecrets created: 0. Values left out: 5.\n"), "{again}");
     assert!(!again.contains("(new)"), "{again}");
     assert_eq!((projects().len(), secrets().len()), (3, 4));
+
+    // A project which gets created takes over the machine accounts of its parent
+    let top = listed.iter().find(|(_, name, _)| name == "Top").unwrap().0.clone();
+    let machine = admin.create_machine(org, "ci", &[(&top, true)]).unwrap();
+    let body = json!({ "name": encrypt("Tree/c", &org.key).unwrap(), "users": [], "groups": [] });
+    let c = admin.client.post(&collections, &body).unwrap()["id"].as_str().unwrap().to_owned();
+    entry("third", &[&c]);
+    let created = stdout(&connect("Top", &["--nested", "--yes"]));
+    assert!(created.contains("\nMachine accounts with access: ci\nProjects created: 1.\n"), "{created}");
+    assert_eq!(access(&admin, org, &machine), granted(&[("Top", true), ("Top/c", true)]));
+}
+
+/// The projects a machine account has access to, by name, with whether it may write.
+fn access(admin: &UserSession, org: &Org, machine: &str) -> Vec<(String, bool)> {
+    let projects = list_projects(&admin.client, org).unwrap();
+    let answer = admin.client.get(&format!("/api/service-accounts/{machine}/granted-policies")).unwrap();
+    let mut access: Vec<_> = answer["grantedProjectPolicies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let policy = &entry["accessPolicy"];
+            let name = projects.iter().find(|(id, ..)| policy["grantedProjectId"] == id.as_str()).unwrap().1.clone();
+            (name, policy["write"].as_bool().unwrap())
+        })
+        .collect();
+    access.sort();
+    access
+}
+
+fn granted(access: &[(&str, bool)]) -> Vec<(String, bool)> {
+    access.iter().map(|&(name, write)| (name.to_owned(), write)).collect()
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn a_project_inside_another_takes_over_its_machine_accounts() {
+    let (email, admin) = sign_up("petra");
+    let org = &admin.orgs[0];
+    let project = |name: &str| admin.create_project(org, name).unwrap();
+    let apps = project("Apps");
+    project("Apps/a");
+    project("Apps/a/b");
+    project("Apps2");
+    project("apps/x");
+
+    // Without --nested only the project itself, with it each one inside, at any depth
+    let create = |name: &str, more: &[&str]| {
+        let args = [&["create-machine", org.id.as_str(), apps.as_str(), name], more].concat();
+        stdout(&vwsm_admin(&email, &args))
+    };
+    let plain = create("plain", &[]).trim().to_owned();
+    assert_eq!(access(&admin, org, &plain), granted(&[("Apps", false)]));
+    let printed = create("writer", &["--nested", "--write"]);
+    let lines: Vec<_> = printed.lines().collect();
+    assert_eq!(lines[..3], ["Apps", "Apps/a", "Apps/a/b"]);
+    assert_eq!(lines.len(), 4);
+    let writer = lines[3].to_owned();
+    let all = [("Apps", true), ("Apps/a", true), ("Apps/a/b", true)];
+    assert_eq!(access(&admin, org, &writer), granted(&all));
+
+    // A new project takes over from its parent, with the same permission, and stdout stays the id
+    let output = vwsm_admin(&email, &["create-project", &org.id, "Apps/new"]);
+    let new = id(&stdout(&output));
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "Machine accounts with access: plain, writer\n");
+    assert_eq!(access(&admin, org, &plain), granted(&[("Apps", false), ("Apps/new", false)]));
+    let with_new = [&all[..], &[("Apps/new", true)]].concat();
+    assert_eq!(access(&admin, org, &writer), granted(&with_new));
+    // The longest name wins: only who has Apps/a
+    let output = vwsm_admin(&email, &["create-project", &org.id, "Apps/a/new"]);
+    stdout(&output);
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "Machine accounts with access: writer\n");
+    for name in ["Apps3", "Other/Apps/a"] {
+        let output = vwsm_admin(&email, &["create-project", &org.id, name]);
+        stdout(&output);
+        assert!(output.stderr.is_empty(), "{name}");
+    }
+
+    // A rename gives nothing, and names who is missing at the new parent
+    let moved = project("moved");
+    let rename = |project: &str, name: &str| {
+        let output = vwsm_admin(&email, &["rename-project", &org.id, project, name]);
+        assert_eq!(stdout(&output), "");
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let hint = "Hint: these machine accounts of the new parent have no access to the project: ";
+    assert_eq!(rename(&moved, "Apps/moved"), format!("{hint}plain, writer\n"));
+    assert_eq!(access(&admin, org, &writer).len(), 5);
+    // The same parent, or none
+    assert_eq!(rename(&moved, "Apps/other"), "");
+    assert_eq!(rename(&moved, "elsewhere"), "");
+    // Only who doesn't have it yet
+    assert_eq!(rename(&new.to_string(), "Apps/a/moved"), "");
+    // Not its own parent
+    assert_eq!(rename(&apps, "Apps/self"), "");
 }
 
 /// Not a real certificate: only the parts around its `notAfter`, which is all that vwsm reads.

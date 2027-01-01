@@ -21,7 +21,7 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::{
-    certificate,
+    certificate, collection,
     state::{Session, Store},
     token::{AccessToken, Seed},
 };
@@ -555,6 +555,95 @@ impl UserSession {
         Ok(())
     }
 
+    /// Id and name of the projects. No name if it can't be decrypted.
+    pub fn projects(&self, org: &Org) -> Result<Vec<(String, Option<String>)>> {
+        let list = self.client.get(&format!("/api/organizations/{}/projects", org.id))?;
+        data(&list)?
+            .iter()
+            .map(|project| {
+                let name = project["name"].as_str().and_then(|name| decrypt(name, &org.key).ok());
+                Ok((text(project, "id")?.to_owned(), name))
+            })
+            .collect()
+    }
+
+    /// Id and name of the machine accounts, ordered by name. The id stands for a name which can't be decrypted, so that
+    /// one broken name doesn't keep the others from getting access.
+    fn accounts(&self, org: &Org) -> Result<Vec<(String, String)>> {
+        let list = self.client.get(&format!("/api/organizations/{}/service-accounts", org.id))?;
+        let mut accounts = data(&list)?
+            .iter()
+            .map(|account| {
+                let id = text(account, "id")?.to_owned();
+                let name = account["name"].as_str().and_then(|name| decrypt(name, &org.key).ok());
+                Ok((name.unwrap_or_else(|| id.clone()), id))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        accounts.sort();
+        Ok(accounts.into_iter().map(|(name, id)| (id, name)).collect())
+    }
+
+    /// For a new project: each machine account with access to its parent gets the same permission for it.
+    pub fn take_over_access(&self, org: &Org, project: &str, name: &str) -> Result<TakenOver> {
+        let projects = self.projects(org)?;
+        let parents = collection::parents(name, &projects);
+        let mut taken = TakenOver::default();
+        if parents.is_empty() {
+            return Ok(taken);
+        }
+        for (id, account) in self.accounts(org)? {
+            match self.add_access(&id, &parents, project) {
+                Ok(true) => taken.given.push(account),
+                Ok(false) => {}
+                Err(error) => taken.failed.push((account, error)),
+            }
+        }
+        Ok(taken)
+    }
+
+    /// The machine accounts which have access to one of `parents` but not to `project`, by name.
+    pub fn accounts_without(&self, org: &Org, project: &str, parents: &[&str]) -> Result<Vec<String>> {
+        let mut without = Vec::new();
+        for (id, account) in self.accounts(org)? {
+            let access = policies(&self.client.get(&format!("/api/service-accounts/{id}/granted-policies"))?)?;
+            if access.iter().any(|(id, _)| parents.contains(&id.as_str()))
+                && !access.iter().any(|(id, _)| id == project)
+            {
+                without.push(account);
+            }
+        }
+        Ok(without)
+    }
+
+    /// Adds `project` with the permission of the parent, and changes nothing which is there. `false` if the machine
+    /// account has no access to a parent.
+    fn add_access(&self, machine: &str, parents: &[&str], project: &str) -> Result<bool> {
+        let path = format!("/api/service-accounts/{machine}/granted-policies");
+        let mut again = true;
+        loop {
+            let answer = self.client.get(&path)?;
+            let access = policies(&answer)?;
+            let of_parents = access.iter().filter(|(id, _)| parents.contains(&id.as_str()));
+            let Some(write) = of_parents.map(|(_, write)| *write).max() else {
+                return Ok(false);
+            };
+            if access.iter().any(|(id, _)| id == project) {
+                return Ok(true);
+            }
+            // The server replaces all of it, so all of it goes back, and only if nobody changed it in between
+            let mut all: Vec<_> = access.iter().map(|(id, write)| (id.as_str(), *write)).collect();
+            all.push((project, write));
+            let body = json!({
+                "projectGrantedPolicyRequests": grants(&all),
+                "lastKnownAccessVersion": text(&answer, "accessVersion")?,
+            });
+            match self.client.put(&path, &body) {
+                Err(error) if again && error.to_string().starts_with(&format!("{path}: 409 ")) => again = false,
+                result => return result.map(|_| true),
+            }
+        }
+    }
+
     pub fn create_token(
         &self,
         org: &Org,
@@ -667,6 +756,26 @@ impl UserSession {
 
 fn grants(projects: &[(&str, bool)]) -> Vec<Value> {
     projects.iter().map(|(id, write)| json!({ "grantedId": id, "read": true, "write": write })).collect()
+}
+
+/// The id of each project of an access, with whether it allows writing. An entry which can't be read is an error:
+/// leaving it out would take it away at the next change.
+fn policies(access: &Value) -> Result<Vec<(String, bool)>> {
+    let list = access["grantedProjectPolicies"].as_array().ok_or_else(|| anyhow!("The answer has no policies"))?;
+    list.iter()
+        .map(|entry| {
+            let policy = &entry["accessPolicy"];
+            let write = policy["write"].as_bool().ok_or_else(|| anyhow!("The answer has no write"))?;
+            Ok((text(policy, "grantedProjectId")?.to_owned(), write))
+        })
+        .collect()
+}
+
+/// The machine accounts which got access to a new project, and those which did not, with the reason.
+#[derive(Default)]
+pub struct TakenOver {
+    pub given: Vec<String>,
+    pub failed: Vec<(String, anyhow::Error)>,
 }
 
 pub struct TokenInfo {
@@ -1348,6 +1457,52 @@ mod tests {
             if !error.is_empty() {
                 assert_eq!(sent[500]["id"], "0");
             }
+        }
+    }
+
+    #[test]
+    fn access_is_added_to_what_is_there_and_a_conflict_is_tried_once_more() {
+        let access = |version: &str, policies: &[(&str, bool)]| {
+            let policies: Vec<_> = policies
+                .iter()
+                .map(|(id, write)| json!({ "accessPolicy": { "grantedProjectId": id, "read": true, "write": write } }))
+                .collect();
+            http("200 OK", "", &json!({ "grantedProjectPolicies": policies, "accessVersion": version }))
+        };
+        let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
+        let done = http("200 OK", "", &Value::Null);
+        let session = |client| UserSession {
+            client,
+            orgs: Vec::new(),
+        };
+
+        // Changed in between: what is there now goes back, with the permission the parent has now
+        let (client, server) = answers(vec![
+            access("one", &[("parent", false)]),
+            conflict.clone(),
+            access("two", &[("parent", true), ("other", false)]),
+            done,
+        ]);
+        assert!(session(client).add_access("machine", &["parent"], "new").unwrap());
+        let sent = &server.join().unwrap()[3].1;
+        assert_eq!(sent["lastKnownAccessVersion"], "two");
+        assert_eq!(
+            sent["projectGrantedPolicyRequests"],
+            json!(grants(&[("parent", true), ("other", false), ("new", true)]))
+        );
+        assert!(sent.get("mayChangeVault").is_none());
+
+        let read = || access("one", &[("parent", false)]);
+        let (client, server) = answers(vec![read(), conflict.clone(), read(), conflict]);
+        let error = session(client).add_access("machine", &["parent"], "new").unwrap_err().to_string();
+        assert!(error.ends_with(": 409 changed"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 4);
+
+        // Nothing is sent without access to the parent, or if the project is there already, whatever its permission
+        for (policies, has) in [(&[("other", true)][..], false), (&[("parent", true), ("new", false)], true)] {
+            let (client, server) = answers(vec![access("one", policies)]);
+            assert_eq!(session(client).add_access("machine", &["parent"], "new").unwrap(), has);
+            server.join().unwrap();
         }
     }
 

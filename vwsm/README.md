@@ -21,7 +21,7 @@ Status: proof of concept. Do not store real secrets with it.
 - The server supports SQLite only.
 - The tool does not support accounts with V2 encryption.
 - Two-factor login supports an authenticator app and email codes. It does not support security keys, Duo or YubiKey.
-- The tool sets access to a project only when it creates the machine account.
+- The tool gives access only when it creates a machine account or a project. It never removes or changes access.
 - The server needs `ORG_EVENTS_ENABLED=true` to record events.
 - The tool shows a maximum of 200 events.
 - A value can have a maximum of 26,191 bytes.
@@ -79,6 +79,53 @@ CAUTION: `vwsm admin empty-trash` deletes the secrets in the trash permanently. 
 The command deletes only the secrets that it shows. If a person changes one of these secrets before you confirm, the server refuses the request.
 The tool sends 500 secrets in each request.
 If a later request fails, the error shows how many secrets are deleted already.
+
+### Projects inside projects
+
+Project `Apps/grafana` is inside project `Apps`, because its name is `Apps`, a `/` and more text.
+This also applies to deeper levels: `Apps/a/b` is inside `Apps` and inside `Apps/a`.
+Upper and lower case count. The tool ignores a `/` at the start and at the end of a name.
+The parent of a project is the project with the longest name that the project is inside.
+If two projects have that name, both are the parent.
+A project with a name that the tool cannot decrypt is not inside another project and has no project inside it.
+
+The server checks each access entry separately. Thus the tool adds one entry for each project.
+It only adds access. A machine account that already has a project keeps its permission for it.
+
+#### Give a new machine account the projects inside a project
+
+WARNING: The machine account can read all secrets of these projects.
+With `--write`, it can also change them.
+
+1. Run `vwsm admin create-machine <org> <project> ci --nested`.
+2. Read the output. It shows the name of each project, one per line, and then the ID of the machine account.
+
+Without `--nested`, the machine account gets `<project>` only.
+
+#### Create a project inside another project
+
+WARNING: The machine accounts of the parent can read all secrets that you add to the new project.
+
+1. Run `vwsm admin create-project <org> Apps/grafana`.
+
+Each machine account with access to the parent gets the same permission for the new project.
+The tool prints `Machine accounts with access: <names>` on stderr. The output on stdout is the ID only.
+`connect-collection --nested` does the same for each project that it creates. It prints this line on stdout.
+
+If the tool cannot give access to a machine account, the project stays.
+The error shows the machine accounts without access, and the command fails.
+
+1. Open the web vault.
+2. Add the project to these machine accounts.
+
+#### Rename a project
+
+`vwsm admin rename-project` gives no access.
+A new name can give the project another parent.
+Then the tool shows the machine accounts of the new parent that do not have the project.
+
+1. Read the hint.
+2. Add the project to these machine accounts in the web vault, if they need it.
 
 ### Two-factor login
 
@@ -275,6 +322,7 @@ Then the collection `Apps/grafana` goes to the project `Homelab/grafana`.
 2. Read the list. The mark `(new)` shows a project that the command creates.
 
 WARNING: The machine accounts of an existing project can read all the new secrets in that project.
+The machine accounts of a parent project can read the new secrets in each new project inside it.
 Make sure that each entry of its collection is for these machines.
 
 3. Run `vwsm admin connect-collection <org> Apps Homelab --nested`.
@@ -294,6 +342,8 @@ An entry can be in more than one of these collections.
 Its values go to the project of the first collection only. For the others, they count as connected.
 The first collection is `<collection>`. The others follow in the order of their names.
 A secret name is used only one time in the run.
+
+A new project gets the machine accounts of its parent. See [Projects inside projects](#projects-inside-projects).
 
 If the command cannot create a project, it does not create the secrets of that project.
 It continues with the other collections and then fails.

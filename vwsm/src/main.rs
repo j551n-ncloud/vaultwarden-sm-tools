@@ -14,7 +14,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use vwsm::{
     api::{
-        MAX_EVENTS, MachineSession, SecretList, UserSession, Vault, create_connected_secret, create_secret,
+        MAX_EVENTS, MachineSession, Org, SecretList, UserSession, Vault, create_connected_secret, create_secret,
         delete_secret, edit_secret, format_expiry, get_value, list_projects, list_secrets, list_versions,
         restore_version,
     },
@@ -197,6 +197,9 @@ enum AdminCommand {
         /// Allow writing too
         #[arg(long)]
         write: bool,
+        /// Also give access to the projects inside the project, and print the names of all of them
+        #[arg(long)]
+        nested: bool,
     },
     /// List the machine accounts
     ListMachines {
@@ -490,7 +493,13 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             org,
             name,
         } => {
-            out(&session.create_project(session.org(&org.to_string())?, name)?);
+            let org = session.org(&org.to_string())?;
+            let id = session.create_project(org, name)?;
+            // On stderr, so that stdout stays the id alone
+            let shared = take_over_access(&session, org, &id, name, warn);
+            // Also after an error, since the project exists
+            out(&id);
+            shared?;
         }
         AdminCommand::ListProjects {
             org,
@@ -503,7 +512,7 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             org,
             project,
             name,
-        } => session.rename_project(session.org(&org.to_string())?, &project.to_string(), name)?,
+        } => rename_project(&session, &org.to_string(), &project.to_string(), name)?,
         AdminCommand::DeleteProject {
             project,
         } => session.delete_project(&project.to_string())?,
@@ -534,9 +543,15 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             project,
             name,
             write,
+            nested,
         } => {
             let org = session.org(&org.to_string())?;
-            out(&session.create_machine(org, name, &[(&project.to_string(), *write)])?);
+            let project = project.to_string();
+            if *nested {
+                create_nested_machine(&session, org, &project, name, *write)?;
+            } else {
+                out(&session.create_machine(org, name, &[(&project, *write)])?);
+            }
         }
         AdminCommand::ListMachines {
             org,
@@ -617,6 +632,67 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
     Ok(())
 }
 
+/// With access to the project and to each one inside it, all at once.
+fn create_nested_machine(session: &UserSession, org: &Org, project: &str, name: &str, write: bool) -> Result<()> {
+    let projects = session.projects(org)?;
+    let Some((_, parent)) = projects.iter().find(|(id, _)| id == project) else {
+        bail!("There is no project {project} in the organization {}", org.id)
+    };
+    let mut all = vec![(project, parent.as_deref().unwrap_or(project))];
+    if let Some(parent) = parent {
+        all.extend(collection::projects_inside(parent, &projects));
+    }
+    let grants: Vec<_> = all.iter().map(|&(id, _)| (id, write)).collect();
+    let machine = session.create_machine(org, name, &grants)?;
+    for (_, name) in all {
+        out(name);
+    }
+    out(&machine);
+    Ok(())
+}
+
+/// For a project which was just created. It stays also if this fails.
+fn take_over_access(session: &UserSession, org: &Org, id: &str, name: &str, line: fn(&str)) -> Result<()> {
+    let taken = session.take_over_access(org, id, name).with_context(|| {
+        format!("The project {name} was created, but the machine accounts of its parent did not get access")
+    })?;
+    if !taken.given.is_empty() {
+        line(&format!("Machine accounts with access: {}", taken.given.join(", ")));
+    }
+    if taken.failed.is_empty() {
+        return Ok(());
+    }
+    for (account, error) in &taken.failed {
+        warn(&format!("Error: {account} did not get access: {error:#}"));
+    }
+    let names: Vec<_> = taken.failed.into_iter().map(|(account, _)| account).collect();
+    bail!("The project {name} was created, but these machine accounts did not get access: {}", names.join(", "))
+}
+
+/// Gives no access, only says which machine accounts of a new parent are missing.
+fn rename_project(session: &UserSession, org: &str, project: &str, name: &str) -> Result<()> {
+    let org = session.org(org)?;
+    let mut projects = session.projects(org)?;
+    // It can't be its own parent
+    let own = projects.iter().position(|(id, _)| id == project).map(|at| projects.remove(at));
+    session.rename_project(org, project, name)?;
+    let before = own.and_then(|(_, name)| name).map(|name| collection::parents(&name, &projects)).unwrap_or_default();
+    let parents = collection::parents(name, &projects);
+    if parents.is_empty() || parents == before {
+        return Ok(());
+    }
+    // The project is renamed already, so this is no reason to fail
+    match session.accounts_without(org, project, &parents) {
+        Ok(accounts) if accounts.is_empty() => {}
+        Ok(accounts) => warn(&format!(
+            "Hint: these machine accounts of the new parent have no access to the project: {}",
+            accounts.join(", ")
+        )),
+        Err(error) => warn(&format!("Warning: can't check the machine accounts of the new parent: {error:#}")),
+    }
+    Ok(())
+}
+
 fn empty_trash(session: &UserSession, org: &str, yes: bool) -> Result<()> {
     let org = session.org(org)?;
     let trash = session.trash(org)?;
@@ -665,7 +741,7 @@ fn connect_collection(
     let client = &session.client;
     let collections = session.list_collections(org)?;
     let collection = collection::find("collection", source.0, &collections)?;
-    let projects: Vec<_> = list_projects(client, org)?.into_iter().map(|(id, name, _)| (id, Some(name))).collect();
+    let projects = session.projects(org)?;
     // With --nested, a project which is given by its name doesn't have to exist yet. An id has to
     let missing = nested
         && Uuid::parse_str(source.1).is_err()
@@ -744,9 +820,18 @@ fn connect_collection(
     }
 
     // Created at the first call, and only tried once
+    let mut unshared = Vec::new();
     let mut project_id = |name: &str| {
         let id = needed.get_mut(name).expect("Each project with a secret is needed");
-        id.get_or_insert_with(|| session.create_project(org, name).map_err(|error| format!("{error:#}"))).clone()
+        id.get_or_insert_with(|| {
+            let id = session.create_project(org, name).map_err(|error| format!("{error:#}"))?;
+            // Its secrets are created all the same
+            if let Err(error) = take_over_access(session, org, &id, name, out) {
+                unshared.push(format!("{error:#}"));
+            }
+            Ok(id)
+        })
+        .clone()
     };
     let mut refused = 0;
     for (secret, source, project) in &new {
@@ -772,8 +857,14 @@ fn connect_collection(
         out(&format!("Projects created: {}.", to_create - failed));
     }
     out(&format!("Secrets created: {}. Values left out: {left_out}.", new.len() - refused));
+    for error in &unshared {
+        warn(&format!("Error: {error}"));
+    }
     if refused > 0 {
         bail!("Secrets not created: {refused}")
+    }
+    if !unshared.is_empty() {
+        bail!("Projects without access for all machine accounts of the parent: {}", unshared.len())
     }
     Ok(())
 }
