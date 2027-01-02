@@ -41,7 +41,7 @@ The job needs:
 - `bash`, `curl`, `sha256sum`, `awk` and `od` on the runner. The Linux runners of GitHub have them.
 - A GitHub secret with the access token, for example `VWSM_ACCESS_TOKEN`.
 
-No tag contains the action yet. Replace `<tag>` with a tag or a commit ID that contains the folder `github-action`.
+Use the tag `vwsm-0.3.0` or a newer tag. Older tags do not contain the folder `github-action`.
 
 ### Recommended: install only, then `vwsm run`
 
@@ -51,9 +51,9 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: j551n-ncloud/vaultwarden-sm-tools/github-action@<tag>
+      - uses: j551n-ncloud/vaultwarden-sm-tools/github-action@vwsm-0.3.0
         with:
-          version: "0.2.0"
+          version: "0.3.0"
           install-only: "true"
       - run: vwsm run --env DB_PASSWORD -- ./deploy.sh
         env:
@@ -68,9 +68,9 @@ Use this only if a following step cannot use `vwsm run`.
 WARNING: Each following step of the job can read these values. This includes actions of other persons.
 
 ```yaml
-      - uses: j551n-ncloud/vaultwarden-sm-tools/github-action@<tag>
+      - uses: j551n-ncloud/vaultwarden-sm-tools/github-action@vwsm-0.3.0
         with:
-          version: "0.2.0"
+          version: "0.3.0"
           server: https://vault.example.com
           access-token: ${{ secrets.VWSM_ACCESS_TOKEN }}
           secrets: |
@@ -83,7 +83,7 @@ WARNING: Each following step of the job can read these values. This includes act
 
 | Input | Required | Meaning |
 |---|---|---|
-| `version` | Yes | Version of `vwsm`, for example `0.2.0`. The action does not accept `latest`. |
+| `version` | Yes | Version of `vwsm`, for example `0.3.0`. The action does not accept `latest`. |
 | `server` | To read secrets | Address of the server |
 | `access-token` | To read secrets | Access token of the machine account |
 | `secrets` | To read secrets | One line for each secret |
@@ -141,7 +141,7 @@ Create these CI/CD variables in the settings of the project:
 
 | Variable | Value | Settings |
 |---|---|---|
-| `VWSM_VERSION` | Version of `vwsm`, for example `0.2.0` | None. You can also set it in `.gitlab-ci.yml`. |
+| `VWSM_VERSION` | Version of `vwsm`, for example `0.3.0` | None. You can also set it in `.gitlab-ci.yml`. |
 | `VWSM_SERVER` | `https://vault.example.com` | None |
 | `VWSM_ACCESS_TOKEN` | The access token | Masked and protected |
 | `VWSM_CA_FILE` | Only for your own CA: the PEM file | Type "File" |
@@ -150,17 +150,17 @@ WARNING: Do not write the access token in `.gitlab-ci.yml`.
 
 A protected variable is only available to jobs on protected branches and protected tags.
 
-No tag contains the template yet. Replace `<tag>` with a tag or a commit ID that contains the folder `gitlab-ci`.
+Use the tag `vwsm-0.3.0` or a newer tag. Older tags do not contain the folder `gitlab-ci`.
 
 ```yaml
 include:
-  - remote: https://raw.githubusercontent.com/j551n-ncloud/vaultwarden-sm-tools/<tag>/gitlab-ci/vwsm.gitlab-ci.yml
+  - remote: https://raw.githubusercontent.com/j551n-ncloud/vaultwarden-sm-tools/vwsm-0.3.0/gitlab-ci/vwsm.gitlab-ci.yml
 
 deploy:
   extends: .vwsm
   image: alpine:3
   variables:
-    VWSM_VERSION: "0.2.0"
+    VWSM_VERSION: "0.3.0"
   script:
     - vwsm run --env DB_PASSWORD -- ./deploy.sh
 ```
