@@ -110,3 +110,39 @@ vaultTest("deleting projects keeps their secrets", {}, async (page) => {
   await eventually(() => names(page), ["IN_WEB", "IN_WEB_2"]);
   assert.ok(infra);
 });
+
+const ida = await signUp("Ida", { orgs: ["Inside"] });
+
+vaultTests(ida)("the page of a project shows the projects inside it", {}, async (page) => {
+  const [inside] = ida.orgs;
+  const parent = await inside.createProject("infra");
+  const child = await inside.createProject("infra/proxmox");
+  await inside.createProject("infra/proxmox/api");
+  await inside.createProject("infra/dns");
+  await inside.createProject("other");
+  await inside.createSecret(child, "PVE_TOKEN", "value");
+  const inner = main(page).getByRole("list", { name: "Projects" });
+  const shown = async () => (await inner.getByRole("link").allInnerTexts()).map((text) => text.trim());
+
+  await open(page, inside, `projects/${parent}`);
+  // Only what is directly inside, with the names of the menu
+  await eventually(shown, ["dns", "proxmox"]);
+  // It has no secret of its own, and says so without hiding the projects
+  await main(page).getByText("No secrets to show").waitFor();
+
+  // The search is for these rows too
+  await main(page).getByPlaceholder("Search secrets").fill("prox");
+  await eventually(shown, ["proxmox"]);
+  await main(page).getByPlaceholder("Search secrets").fill("");
+  await eventually(shown, ["dns", "proxmox"]);
+
+  await inner.getByRole("link", { name: "proxmox" }).click();
+  await main(page).getByRole("heading", { level: 1, name: "infra/proxmox" }).waitFor();
+  await eventually(shown, ["api"]);
+  await eventually(() => names(page), ["PVE_TOKEN"]);
+
+  // A project with nothing inside has no such rows
+  await inner.getByRole("link", { name: "api" }).click();
+  await main(page).getByRole("heading", { level: 1, name: "infra/proxmox/api" }).waitFor();
+  await eventually(shown, []);
+});

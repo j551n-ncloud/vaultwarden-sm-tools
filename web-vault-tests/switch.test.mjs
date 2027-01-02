@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { SERVER, machineLogin, request, signUp, vwsm, vwsmAdmin, vwsmAdminResult, vwsmResult } from "./helpers.mjs";
 import { worldTest } from "./connected.mjs";
-import { button, connected as connectedToServer, dialog, eventually, login, main, newPage, open, settled, vaultTests } from "./page.mjs";
+import { button, connected as connectedToServer, dialog, eventually, login, main, newPage, open, settled, toVault, vaultTests } from "./page.mjs";
 
 const SWITCHED = 2291;
 /** A route which only persons can call. To a machine it answers 401, whether the organization is on or not. */
@@ -219,18 +219,12 @@ const OFF = "Secrets Manager is off for this organization";
 const offHeading = (page) => page.getByRole("heading", { level: 1, name: OFF });
 const entryLink = (page) => page.getByRole("link", { name: "Secrets Manager" });
 
-/** A new account first gets asked to add the browser extension, and the vault comes after that. */
-async function toVault(page) {
-  await page.waitForURL(/#\/(vault|setup-extension)/);
-  if (page.url().includes("setup-extension")) {
-    await page.getByRole("button", { name: "Add it later" }).or(page.getByRole("link", { name: "Add it later" })).click();
-    await page.getByRole("link", { name: "Skip to web app" }).click();
-  }
-  await page.waitForURL(/#\/vault/);
-  // A welcome can come after that. Behind it nothing has a role, so every "there is no entry" would pass
-  const welcome = page.getByRole("dialog").getByRole("button", { name: "Skip" });
-  await welcome.waitFor({ timeout: 5_000 }).then(() => welcome.click(), () => {});
-  await page.getByRole("link", { name: "Password Manager" }).first().waitFor();
+/** The page "Organization info" of the Admin Console. */
+async function toSettings(page, org) {
+  const target = `#/organizations/${org.id}/settings/account`;
+  await page.evaluate((hash) => (location.hash = hash), target);
+  await page.waitForURL((url) => url.hash === target);
+  await main(page).getByRole("heading", { name: "Secrets Manager", exact: true }).waitFor();
 }
 
 const olive = await signUp("Olive", { orgs: ["Bakery"], secretsManager: false });
@@ -248,8 +242,12 @@ vaultTests(olive)("an Owner switches on, and off with a question", {}, async (pa
   await eventually(() => bakery.secretsManagerSwitch(), { enabled: true });
   await open(page, bakery, "secrets");
 
+  // The switch is in the settings of the organization, not in the menu of the Secrets Manager
+  assert.equal(await page.getByRole("navigation").getByText("Switch off Secrets Manager").count(), 0);
+  await toSettings(page, bakery);
+
   const question = dialog(page, "Switch off Secrets Manager?");
-  await button(page, "Switch off Secrets Manager").click();
+  await button(main(page), "Switch off Secrets Manager").click();
   assert.match(await question.innerText(), /machine accounts/i);
   assert.match(await question.innerText(), /When you switch it on again, the same access tokens work again\./);
   await button(question, "Cancel").click();
@@ -257,9 +255,20 @@ vaultTests(olive)("an Owner switches on, and off with a question", {}, async (pa
   assert.deepEqual(await bakery.secretsManagerSwitch(), { enabled: true });
   assert.equal(await offHeading(page).count(), 0);
 
-  await button(page, "Switch off Secrets Manager").click();
+  await button(main(page), "Switch off Secrets Manager").click();
   await button(question, "Switch off").click();
+  await eventually(() => bakery.secretsManagerSwitch(), { enabled: false });
+  // The same place switches it on again
+  await button(main(page), "Switch on Secrets Manager").waitFor();
+  await page.evaluate((hash) => (location.hash = hash), `#/sm/${bakery.id}`);
   await offHeading(page).waitFor();
+
+  await toSettings(page, bakery);
+  await button(main(page), "Switch on Secrets Manager").click();
+  await button(main(page), "Switch off Secrets Manager").waitFor();
+  await eventually(() => bakery.secretsManagerSwitch(), { enabled: true });
+  await button(main(page), "Switch off Secrets Manager").click();
+  await button(question, "Switch off").click();
   await eventually(() => bakery.secretsManagerSwitch(), { enabled: false });
 });
 

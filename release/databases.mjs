@@ -24,11 +24,12 @@ const serverRepo = process.env.SERVER_REPO || join(import.meta.dirname, "../../v
 const source = (file) => readFileSync(join(serverRepo, file), "utf8");
 // The migrations only ours has, the newest first, which is also the order to remove them in
 const MIGRATIONS = [
+  ["20270102120000", "2027-01-02-120000_add_secrets_manager_member_access"],
   ["20270101120000", "2027-01-01-120000_add_secrets_manager_person_access"],
   ["20261231120000", "2026-12-31-120000_add_secrets_manager"],
 ];
 const TABLES = [
-  "sm_access_policies", "sm_access_tokens", "sm_group_access_policies", "sm_organizations", "sm_personal_links",
+  "sm_access_policies", "sm_access_tokens", "sm_group_access_policies", "sm_member_access", "sm_organizations", "sm_personal_links",
   "sm_projects", "sm_secret_links", "sm_secret_versions", "sm_secrets", "sm_service_accounts", "sm_user_access_policies",
 ];
 // Each column of ours which names another row. Without foreign keys to official tables, a row may stay after an official
@@ -46,6 +47,7 @@ const PARENTS = [
   ["sm_access_tokens", "service_account_uuid", "sm_service_accounts"],
   ["sm_access_policies", "service_account_uuid", "sm_service_accounts"],
   ["sm_access_policies", "project_uuid", "sm_projects"],
+  ["sm_member_access", "membership_uuid", "users_organizations"],
   ["sm_user_access_policies", "member_uuid", "users_organizations"],
   ["sm_user_access_policies", "project_uuid", "sm_projects"],
   ["sm_group_access_policies", "group_uuid", "groups"],
@@ -602,6 +604,11 @@ async function withSecrets(t, db, client) {
         own[member] = { project, secret: await homelab.createSecret(project, member.toUpperCase(), `for ${member}`) };
       }
       const { ben, cara, dan, erin, fred } = members;
+      // The official image knows no check box for the Secrets Manager, so who was invited there starts without it
+      for (const member of [ben, cara, dan, erin, fred]) {
+        assert.equal(await homelab.allowed(member.id), false, "allowed without the box");
+        await homelab.allow(member.id, true);
+      }
       await homelab.giveAccess(own.ben.project, { member: ben.id }, "write");
       await homelab.giveAccess(own.cara.project, { group: leaves });
       await homelab.giveAccess(own.dan.project, { member: dan.id }, "write");

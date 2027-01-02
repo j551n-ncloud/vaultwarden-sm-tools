@@ -263,6 +263,30 @@ When an Owner or Admin leaves or loses the role, do these steps:
 
 A database that an older test build of this fork made does not operate with this version. Start with a new database.
 
+## Give the Secrets Manager to a member
+
+An Owner or Admin always has the Secrets Manager. Each other member needs two things:
+
+- The check box "This user can access Secrets Manager" in the dialog of the member.
+- Access to a minimum of one project, directly or through a group.
+
+The member list in the Admin Console shows the mark "Secrets Manager" for each member who has the check box.
+
+1. Open the Admin Console and select **Members**.
+2. Select the member.
+3. Set the check box "This user can access Secrets Manager".
+4. Select **Save**.
+5. Open the Secrets Manager and edit a project.
+6. Select the tab **Access**, add the member and select **Save**.
+
+To take the Secrets Manager away from a member, clear the check box. The access to the projects stays in the list.
+It has an effect again when you set the check box again.
+
+CAUTION: The official image does not know this check box. A member who was invited while the official image ran does
+not have it. After you change to our image, set the check box for each member who must use the Secrets Manager.
+
+An update from an older image of this fork sets the check box for each member who has access to a project.
+
 ## Event log
 
 The server records events only if `ORG_EVENTS_ENABLED` is `true`.
@@ -320,26 +344,29 @@ With SQLite:
 
    | File in `migrations/sqlite` | Name on the server |
    |---|---|
+   | `2027-01-02-120000_add_secrets_manager_member_access/down.sql` | `down-member.sql` |
    | `2027-01-01-120000_add_secrets_manager_person_access/down.sql` | `down-access.sql` |
    | `2026-12-31-120000_add_secrets_manager/down.sql` | `down.sql` |
 
-4. Run this command on the server. It runs `down-access.sql` first.
+4. Run this command on the server. It runs `down-member.sql` first, then `down-access.sql`.
    The database does not change in these cases: a file is missing or empty, a statement fails, or a table of the Secrets Manager stays.
    The database also does not change if a column of the Secrets Manager stays in the table `event`.
    The last two cases show that a file is not the correct one. The message is then `CHECK constraint failed`.
 
    ```sh
-   test -s down-access.sql && test -s down.sql && sql="$(cat down-access.sql down.sql)" &&
+   test -s down-member.sql && test -s down-access.sql && test -s down.sql &&
+     sql="$(cat down-member.sql down-access.sql down.sql)" &&
      printf 'BEGIN;\n%s\n%s\n%s\n' "$sql" \
        "CREATE TEMP TABLE left_over(n CHECK (n = 0)); INSERT INTO left_over SELECT count(*) FROM sqlite_master WHERE name LIKE 'sm!_%' ESCAPE '!'; INSERT INTO left_over SELECT count(*) FROM pragma_table_info('event') WHERE name IN ('secret_uuid', 'project_uuid', 'service_account_uuid');" \
-       "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000'); COMMIT;" |
+       "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270102120000', '20270101120000', '20261231120000'); COMMIT;" |
      sqlite3 -bail data/db.sqlite3
    ```
 
    The command needs `sqlite3` 3.35.0 or newer. With an older version, a statement fails and the database does not change.
-   If your database never ran an image with the migration `2027-01-01-120000`, the command fails at `down-access.sql`.
-   The database then does not change. In this case, use `down.sql` only:
-   remove `test -s down-access.sql &&` and `down-access.sql` from the command.
+   If your database never ran an image with the migration `2027-01-02-120000`, the command fails at `down-member.sql`.
+   The database then does not change. In this case, remove `test -s down-member.sql &&` and `down-member.sql` from the command.
+   If your database also never ran an image with the migration `2027-01-01-120000`, use `down.sql` only:
+   remove `test -s down-access.sql &&` and `down-access.sql` from the command too.
 
 5. Start Vaultwarden: `docker compose up -d`.
 
@@ -349,23 +376,23 @@ CAUTION: The copy of the data folder does not contain the database. Make a backu
 
 1. Stop Vaultwarden: `docker compose stop`.
 2. Make a backup of the database with its own tools.
-3. Copy the two `down.sql` files to the computer that can reach the database, with the names from the table above.
+3. Copy the three `down.sql` files to the computer that can reach the database, with the names from the table above.
    Take them from `migrations/mysql` for MySQL and MariaDB, or from `migrations/postgresql` for PostgreSQL.
-4. Run the command for your database. Replace the words in angle brackets. It runs `down-access.sql` first.
+4. Run the command for your database. Replace the words in angle brackets. It runs `down-member.sql` first.
 
    PostgreSQL:
 
    ```sh
-   test -s down-access.sql && test -s down.sql &&
-     { cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000');"; } |
+   test -s down-member.sql && test -s down-access.sql && test -s down.sql &&
+     { cat down-member.sql; echo; cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270102120000', '20270101120000', '20261231120000');"; } |
      psql -v ON_ERROR_STOP=1 --single-transaction -h <server> -U <user> <database>
    ```
 
    MySQL, or MariaDB with `mariadb` in place of `mysql`:
 
    ```sh
-   test -s down-access.sql && test -s down.sql &&
-     { cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000');"; } |
+   test -s down-member.sql && test -s down-access.sql && test -s down.sql &&
+     { cat down-member.sql; echo; cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270102120000', '20270101120000', '20261231120000');"; } |
      mysql -h <server> -u <user> -p <database>
    ```
 

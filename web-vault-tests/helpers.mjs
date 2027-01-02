@@ -109,8 +109,14 @@ class Account {
   /** With the Secrets Manager switched on, which a new organization doesn't have. The official server can't. */
   async createOrg(name, { secretsManager = true } = {}) {
     const key = randomBytes(64);
+    // A key pair of its own, as the web vault makes one: its settings page shows the fingerprint of it
+    const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const keys = {
+      publicKey: base64(pair.publicKey.export({ type: "spki", format: "der" })),
+      encryptedPrivateKey: encrypt(key, pair.privateKey.export({ type: "pkcs8", format: "der" })),
+    };
     const { id } = await this.post("api/organizations", {
-      name, billingEmail: this.email, collectionName: encrypt(key, "Default"), key: wrap(this.publicKey, key), planType: 0,
+      name, billingEmail: this.email, collectionName: encrypt(key, "Default"), key: wrap(this.publicKey, key), planType: 0, keys,
     });
     const org = new Org(this, id, name, key);
     this.orgs.push(org);
@@ -136,9 +142,11 @@ class Account {
   }
 
   /** Only an Owner or Admin can, and `type` is 0 for an Owner, 1 for an Admin and 2 for a User. */
-  async invite(org, account, type, { confirm = true } = {}) {
+  /** `allowed`: the check box "can access Secrets Manager" of the member. `null` sends nothing, like an older client. */
+  async invite(org, account, type, { confirm = true, allowed = true } = {}) {
     const users = `api/organizations/${org.id}/users`;
-    await this.post(`${users}/invite`, { emails: [account.email], type });
+    const box = allowed === null ? {} : { accessSecretsManager: allowed };
+    await this.post(`${users}/invite`, { emails: [account.email], type, ...box });
     const { data } = await this.get(users);
     const member = data.find(({ email }) => email === account.email);
     if (confirm) await this.post(`${users}/${member.id}/confirm`, { key: wrap(account.publicKey, org.key) });
@@ -268,9 +276,9 @@ class Org {
    * Signs up a new account and makes it a member, by default a confirmed User. `type` is as for `invite`. With `confirm`
    * false it stays accepted. Returns the id of the membership, the account with its `userId`, and `org` to act as it.
    */
-  async addMember(name, { type = 2, confirm = true } = {}) {
+  async addMember(name, { type = 2, confirm = true, allowed = true } = {}) {
     const account = await signUp(name, { orgs: [] });
-    const id = await this.owner.invite(this, account, type, { confirm });
+    const id = await this.owner.invite(this, account, type, { confirm, allowed });
     account.userId = (await account.get("api/accounts/profile")).id;
     return { id, account, org: this.as(account) };
   }
@@ -280,6 +288,20 @@ class Org {
     const path = `api/organizations/${this.id}/users/${memberId}`;
     const { groups } = await this.owner.get(`${path}?includeGroups=true`);
     await this.owner.put(path, { type, collections: [], groups, permissions: {} });
+  }
+
+  /** The check box "can access Secrets Manager" of a member. The role and the groups of the member stay. */
+  async allow(memberId, allowed) {
+    const path = `api/organizations/${this.id}/users/${memberId}`;
+    // The collections stay too, so that nothing of the password manager changes
+    const { type, groups, collections, permissions } = await this.owner.get(`${path}?includeGroups=true`);
+    await this.owner.put(path, { type, collections: collections ?? [], groups, permissions: permissions ?? {}, accessSecretsManager: allowed });
+  }
+
+  /** What the member list says about a member: whether the check box is set. */
+  async allowed(memberId) {
+    const { data } = await this.owner.get(`api/organizations/${this.id}/users`);
+    return data.find(({ id }) => id === memberId).accessSecretsManager;
   }
 
   /** Only an Owner can. While it is off, nothing else of the Secrets Manager answers for the organization. */
