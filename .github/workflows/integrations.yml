@@ -1,0 +1,51 @@
+# Tests the GitHub Action and the GitLab template.
+#
+# - test: the scripts without a server and shellcheck.
+# - install: the action downloads a real release and checks it (no server needed).
+name: integrations
+
+on:
+  push:
+    branches: [main]
+    # names.rs has the names which the action refuses too
+    paths: ["github-action/**", "gitlab-ci/**", "vwsm/src/names.rs", ".github/workflows/integrations.yml"]
+  pull_request:
+    paths: ["github-action/**", "gitlab-ci/**", "vwsm/src/names.rs", ".github/workflows/integrations.yml"]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tests of the scripts
+        run: bash github-action/test.sh
+
+      - name: shellcheck
+        run: |
+          shellcheck github-action/fetch.sh github-action/test.sh
+          # The shell part of the GitLab template
+          sed -n '/^    - |$/,$p' gitlab-ci/vwsm.gitlab-ci.yml | sed -e 1d -e 's/^      //' > "$RUNNER_TEMP/before_script.sh"
+          shellcheck --shell=sh "$RUNNER_TEMP/before_script.sh"
+
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./github-action
+        with:
+          version: "0.2.0"
+          install-only: "true"
+
+      - name: Check the program
+        run: |
+          test "$(vwsm --version)" = "vwsm 0.2.0"

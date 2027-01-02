@@ -3,7 +3,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io::{IsTerminal, Write},
+    io::{IsTerminal, Read, Write},
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -25,7 +26,7 @@ use vwsm::{
     names::{printable, select},
     state,
     token::AccessToken,
-    value,
+    transfer, value,
 };
 
 /// Secrets Manager for this Vaultwarden fork (proof of concept).
@@ -283,6 +284,22 @@ enum AdminCommand {
     EmptyTrash {
         org: Uuid,
         /// Don't ask. Needed without a terminal
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Write all projects and secrets as JSON, with the values in clear text
+    Export {
+        org: Uuid,
+        /// A new file, which only you can read. Without it, stdout, which must not be a terminal
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+    },
+    /// Create the projects and secrets of such a file, after checking it and asking
+    Import {
+        org: Uuid,
+        /// The JSON file, or - for stdin
+        file: PathBuf,
+        /// Don't ask. Needed without a terminal, and with - as the file
         #[arg(long)]
         yes: bool,
     },
@@ -553,11 +570,13 @@ fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
 fn value_of(session: &MachineSession, id: &Uuid) -> Result<String> {
     let (value, outdated) = get_value(&session.client, &session.org, id)?;
     if outdated {
-        warn(&format!(
-            "Warning: the secret {id} may be outdated. Its vault entry was changed, open the web vault to update it."
-        ));
+        warn(&outdated_warning(&id.to_string()));
     }
     Ok(value)
+}
+
+fn outdated_warning(id: &str) -> String {
+    format!("Warning: the secret {id} may be outdated. Its vault entry was changed, open the web vault to update it.")
 }
 
 fn print_vault(vault: &Vault) {
@@ -639,6 +658,20 @@ fn random_value() -> String {
 }
 
 fn admin(server: &str, args: &AdminArgs) -> Result<()> {
+    // What is wrong without the server is said before the password is asked for
+    let mut import = None;
+    match &args.command {
+        AdminCommand::Export {
+            output,
+            ..
+        } => check_output(output.as_deref())?,
+        AdminCommand::Import {
+            file,
+            yes,
+            ..
+        } => import = Some(read_import(file, *yes)?),
+        _ => {}
+    }
     let password = match std::env::var("VWSM_PASSWORD") {
         Ok(password) => password,
         Err(_) => rpassword::prompt_password("Master password: ")?,
@@ -805,6 +838,18 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
             org,
             yes,
         } => empty_trash(&session, &org.to_string(), *yes)?,
+        AdminCommand::Export {
+            org,
+            output,
+        } => export(&session, &org.to_string(), output.as_deref())?,
+        AdminCommand::Import {
+            org,
+            yes,
+            ..
+        } => {
+            let file = import.expect("The file was read above");
+            import_file(&session, &org.to_string(), &file, *yes)?;
+        }
         AdminCommand::Events {
             org,
             days,
@@ -831,6 +876,116 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
         } => {
             session.revoke_token(&machine.to_string(), &token.to_string())?;
         }
+    }
+    Ok(())
+}
+
+/// Before the values are read: where the file can go.
+fn check_output(output: Option<&Path>) -> Result<()> {
+    match output {
+        // Also a link which leads nowhere
+        Some(path) if path.symlink_metadata().is_ok() => {
+            bail!("The file {} exists already, and it is not replaced", path.display())
+        }
+        None if std::io::stdout().is_terminal() => bail!(
+            "Nothing was exported: the file has every value in clear text, and stdout is a terminal. Use --output \
+             <FILE>, or send stdout to a file or a program"
+        ),
+        _ => Ok(()),
+    }
+}
+
+fn export(session: &UserSession, org: &str, output: Option<&Path>) -> Result<()> {
+    let org = session.org(org)?;
+    session.check_owner_or_admin(org)?;
+    let export = session.export(org)?;
+    let text = format!("{:#}\n", export.file);
+    match output {
+        Some(path) => write_new(path, &text).with_context(|| format!("Can't write the file {}", path.display()))?,
+        None => {
+            let mut stdout = std::io::stdout().lock();
+            stdout.write_all(text.as_bytes())?;
+            stdout.flush()?;
+        }
+    }
+    for id in &export.unreadable_projects {
+        warn(&format!("Warning: skipped the project {id}, its name can't be decrypted"));
+    }
+    for id in &export.unreadable_secrets {
+        warn(&format!("Warning: skipped the secret {id}, it can't be decrypted"));
+    }
+    for id in &export.outdated {
+        warn(&outdated_warning(id));
+    }
+    for id in &export.empty {
+        warn(&format!("Warning: the secret {id} has an empty value, and an import refuses a file with it"));
+    }
+    Ok(())
+}
+
+/// Only for this user, and never over a file which is there.
+fn write_new(path: &Path, text: &str) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    // Half a file would look like an export
+    file.write_all(text.as_bytes()).and_then(|()| file.sync_all()).inspect_err(|_| {
+        let _ = std::fs::remove_file(path);
+    })
+}
+
+fn read_import(path: &Path, yes: bool) -> Result<transfer::File> {
+    let file = if path == Path::new("-") {
+        // The question would be asked where the file comes from
+        if !yes {
+            bail!("Nothing was created: with the file from stdin, use --yes")
+        }
+        let mut file = Vec::new();
+        std::io::stdin().lock().read_to_end(&mut file).context("Can't read the file from stdin")?;
+        file
+    } else {
+        std::fs::read(path).with_context(|| format!("Can't read the file {}", path.display()))?
+    };
+    transfer::check(&file).context("Nothing was created, the file was refused")
+}
+
+fn import_file(session: &UserSession, org: &str, file: &transfer::File, yes: bool) -> Result<()> {
+    let org = session.org(org)?;
+    session.check_owner_or_admin(org)?;
+    let plan = session.plan_import(org, file)?;
+    let reused = plan.reused.iter().filter(|id| id.is_some()).count();
+    let projects = file.projects.len() - reused;
+    warn(&format!("This creates {projects} projects and {} secrets.", file.secrets.len()));
+    warn(&format!("Projects which exist already and are reused: {reused}."));
+    warn(&format!("Secrets with a name which exists already in the same project: {}.", plan.existing));
+    // No question about nothing
+    if !yes && (projects > 0 || !file.secrets.is_empty()) {
+        confirm("create", "Nothing was created")?;
+    }
+
+    // Like `create-project`, also if the import stops later
+    let mut shared = Vec::new();
+    let mut unchecked = Vec::new();
+    let done = session.import(org, file, &plan, |id, name| match take_over_access(session, org, id, name) {
+        Ok(taken) => {
+            if !taken.given.is_empty() {
+                out(&format!("Machine accounts with access to {name}: {}", taken.given.join(", ")));
+            }
+            shared.push((name.to_owned(), taken));
+        }
+        Err(error) => unchecked.push(format!("{error:#}")),
+    });
+    let mut unshared = unchecked;
+    unshared.extend(shared.iter().filter_map(|(name, taken)| missing_access(name, taken)));
+    for error in unshared.iter().chain(&missing_inside(&shared)) {
+        warn(&format!("Error: {error}"));
+    }
+    let done = done?;
+    out(&format!("Projects created: {}. Secrets created: {}.", done.projects, done.secrets));
+    if let Some(failure) = run_failure(0, unshared.len()) {
+        bail!(failure)
     }
     Ok(())
 }

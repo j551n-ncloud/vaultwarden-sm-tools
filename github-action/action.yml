@@ -1,0 +1,43 @@
+name: vwsm
+description: Install vwsm and give secrets of the Secrets Manager to the following steps (Linux only)
+
+inputs:
+  version:
+    description: Version of vwsm, for example 0.2.0. There is no "latest"
+    required: true
+  server:
+    description: Address of the server. Not used with install-only
+    required: false
+  access-token:
+    description: Access token of the machine account, from a GitHub secret. Not used with install-only
+    required: false
+  secrets:
+    description: One line for each secret, ENV_NAME=<id of the secret>. Not used with install-only
+    required: false
+  ca-file:
+    description: Path of a PEM file with the certificate of your own certificate authority
+    required: false
+  install-only:
+    description: Set to "true" to only install vwsm, for your own "vwsm run" step
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # The inputs go in as variables, never as text of the script
+    - name: Install vwsm
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+      run: bash "$GITHUB_ACTION_PATH/fetch.sh" install
+
+    - name: Read the secrets
+      if: inputs.install-only != 'true'
+      shell: bash
+      env:
+        INPUT_SERVER: ${{ inputs.server }}
+        INPUT_ACCESS_TOKEN: ${{ inputs.access-token }}
+        INPUT_SECRETS: ${{ inputs.secrets }}
+        INPUT_CA_FILE: ${{ inputs.ca-file }}
+      run: bash "$GITHUB_ACTION_PATH/fetch.sh" fetch

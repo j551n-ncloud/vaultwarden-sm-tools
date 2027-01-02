@@ -1,0 +1,56 @@
+# Installs vwsm in a job. See integrations/README.md.
+#
+# CI/CD variables of the project or group:
+#   VWSM_VERSION       version of vwsm, for example 0.2.0 (there is no "latest")
+#   VWSM_SERVER        address of the server
+#   VWSM_ACCESS_TOKEN  access token of the machine account, masked and protected
+#
+# A job uses "extends: .vwsm" and then "vwsm run --env NAME -- <command>".
+# The image needs sh and wget or curl (Linux, amd64 or arm64).
+.vwsm:
+  before_script:
+    - |
+      VWSM_BIN="$(mktemp -d)"
+      (
+        set -eu
+        fail() {
+          echo "vwsm: $*" >&2
+          exit 1
+        }
+        case "${VWSM_VERSION:-}" in
+          "" | *[!0-9.]* | .* | *.) fail "set VWSM_VERSION to a version like 0.2.0" ;;
+          *.*.*) ;;
+          *) fail "set VWSM_VERSION to a version like 0.2.0" ;;
+        esac
+        [ "$(uname -s)" = Linux ] || fail "only Linux is supported"
+        case "$(uname -m)" in
+          x86_64 | amd64) arch=amd64 ;;
+          aarch64 | arm64) arch=arm64 ;;
+          *) fail "only amd64 and arm64 are supported, this is $(uname -m)" ;;
+        esac
+        program="vwsm-linux-$arch"
+        url="https://github.com/j551n-ncloud/vaultwarden-sm-tools/releases/download/vwsm-$VWSM_VERSION"
+        for file in "$program" SHA256SUMS; do
+          if command -v curl >/dev/null 2>&1; then
+            curl --fail --silent --show-error --location --retry 3 --output "$VWSM_BIN/$file" "$url/$file" ||
+              fail "could not download $file of the release vwsm-$VWSM_VERSION"
+          elif command -v wget >/dev/null 2>&1; then
+            wget -q -O "$VWSM_BIN/$file" "$url/$file" ||
+              fail "could not download $file of the release vwsm-$VWSM_VERSION"
+          else
+            fail "this image has no curl and no wget, install one of them"
+          fi
+        done
+        expected="$(awk -v file="$program" '$2 == file || $2 == "*" file { print $1 }' "$VWSM_BIN/SHA256SUMS")"
+        actual="$(sha256sum "$VWSM_BIN/$program")"
+        [ "${#expected}" -eq 64 ] || fail "SHA256SUMS has no single checksum for $program"
+        [ "${actual%% *}" = "$expected" ] || fail "the checksum of $program is wrong"
+        mv "$VWSM_BIN/$program" "$VWSM_BIN/vwsm"
+        chmod 0755 "$VWSM_BIN/vwsm"
+        echo "vwsm $VWSM_VERSION for $arch is installed, the checksum is correct"
+      )
+      # GitLab stops at an error anyway, this is for a shell without errexit.
+      # Not `( ... ) || exit 1`: a shell with errexit ignores errors inside such a list
+      # shellcheck disable=SC2181
+      [ "$?" -eq 0 ] || exit 1
+      export PATH="$VWSM_BIN:$PATH"
