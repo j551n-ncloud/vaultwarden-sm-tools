@@ -49,6 +49,8 @@
         chmod 0755 "$VWSM_BIN/vwsm"
         echo "vwsm $VWSM_VERSION for $arch is installed, the checksum is correct"
       )
-      # GitLab stops at an error anyway, this is for a shell without errexit
+      # GitLab stops at an error anyway, this is for a shell without errexit.
+      # Not `( ... ) || exit 1`: a shell with errexit ignores errors inside such a list
+      # shellcheck disable=SC2181
       [ "$?" -eq 0 ] || exit 1
       export PATH="$VWSM_BIN:$PATH"
