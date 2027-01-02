@@ -95,16 +95,18 @@ vaultTest("the earlier values of a secret", {}, async (page) => {
   await menu(page, main(page), "TOKEN", "Version history");
   history = dialog(page, "Version history TOKEN");
   const columns = async () => (await rows(history)).map((cells) => cells.slice(1));
-  await eventually(columns, [["Alice", HIDDEN], ["Alice", HIDDEN], ["-", HIDDEN]]);
+  // A member is shown with the email too, since everybody chooses their name themselves
+  const ALICE = `Alice (${alice.email})`;
+  await eventually(columns, [[ALICE, HIDDEN], [ALICE, HIDDEN], ["-", HIDDEN]]);
   const pick = async (index, item) => {
     await button(history.locator("tbody tr").nth(index), "Options").click();
     await page.getByRole("menuitem", { name: item, exact: true }).click();
   };
   await pick(1, "Toggle visibility");
-  await eventually(columns, [["Alice", HIDDEN], ["Alice", "two\r\nlines"], ["-", HIDDEN]]);
+  await eventually(columns, [[ALICE, HIDDEN], [ALICE, "two\r\nlines"], ["-", HIDDEN]]);
   await pick(1, "Toggle visibility");
   await pick(2, "Toggle visibility");
-  await eventually(columns, [["Alice", HIDDEN], ["Alice", HIDDEN], ["-", "one"]]);
+  await eventually(columns, [[ALICE, HIDDEN], [ALICE, HIDDEN], ["-", "one"]]);
   await pick(1, "Copy secret value");
   await eventually(() => clipboard(page), "two\r\nlines");
 

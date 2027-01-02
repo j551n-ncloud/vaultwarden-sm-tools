@@ -4,8 +4,11 @@
 //! ```text
 //! SIGNUPS_ALLOWED=true
 //! ORG_EVENTS_ENABLED=true
+//! ORG_GROUPS_ENABLED=true
 //! LOGIN_RATELIMIT_MAX_BURST=1000
 //! LOGIN_RATELIMIT_SECONDS=1
+//! SM_LOGIN_RATELIMIT_MAX_BURST=1000
+//! SM_LOGIN_RATELIMIT_SECONDS=1
 //! UNAUTHENTICATED_RATELIMIT_MAX_BURST=1000
 //! UNAUTHENTICATED_RATELIMIT_SECONDS=1
 //! ```
@@ -14,6 +17,9 @@
 //! sign-up, and an invited member doesn't have to accept by mail.
 //!
 //! The tests which aren't ignored need no server, only `python3`: `cargo test --test e2e`.
+//!
+//! The server has to be the one with the switch per organization, since every test switches its organization on. Older
+//! ones can't run these tests.
 //!
 //! With `VWSM_TEST_FOREIGN_ORG`, the id of an organization which is already on the server, it also checks that the new
 //! accounts can't reach that one.
@@ -111,7 +117,10 @@ fn sign_up(name: &str) -> (String, UserSession) {
     });
     session.client.post("/api/organizations", &body).unwrap();
     // Again, since the organization key is loaded at login
-    (email.clone(), UserSession::login(&server(), &email, PASSWORD).unwrap())
+    let session = UserSession::login(&server(), &email, PASSWORD).unwrap();
+    // A new organization is off
+    session.switch_secrets_manager(&session.orgs[0], true).unwrap();
+    (email, session)
 }
 
 #[track_caller]
@@ -405,10 +414,10 @@ fn machines_and_agents() {
     assert_eq!(visible(&reader), ["DB_PASSWORD", "API_TOKEN"]);
 }
 
-/// Invites a user as an Admin and confirms them, with `invited` run in between. Returns the id of the member.
-fn add_member(owner: &UserSession, org: &Org, email: &str, invited: impl FnOnce()) -> String {
+/// Invites a user with this role and confirms them, with `invited` run in between. Returns the id of the member.
+fn add_member(owner: &UserSession, org: &Org, email: &str, role: u8, invited: impl FnOnce()) -> String {
     let users = format!("/api/organizations/{}/users", org.id);
-    owner.client.post(&format!("{users}/invite"), &json!({ "emails": [email], "type": 1 })).unwrap();
+    owner.client.post(&format!("{users}/invite"), &json!({ "emails": [email], "type": role })).unwrap();
     invited();
     let members = owner.client.get(&users).unwrap();
     let member = members["data"].as_array().unwrap().iter().find(|member| member["email"] == email).unwrap();
@@ -458,7 +467,10 @@ fn history_management_and_events() {
     }
     edit_secret(&agent.client, &agent.org, &secret, Some("RENAMED"), None, None).unwrap();
     assert_eq!(values(), ["value-2", "value-1"]);
-    assert_eq!(versions()[0].editor.as_deref(), Some(format!("machine {agent_id}").as_str()));
+    // Who replaced a value is only told to Owners and Admins
+    assert_eq!(versions()[0].editor, None);
+    let seen = list_versions(&admin.client, org, &secret).unwrap();
+    assert_eq!(seen[0].editor.as_deref(), Some(format!("machine {agent_id}").as_str()));
 
     // The list has the ids but none of the values
     let first = versions().pop().unwrap();
@@ -759,7 +771,7 @@ fn a_former_admin_loses_access() {
 
     let users = format!("/api/organizations/{}/users", org.id);
     // Not confirmed yet
-    let member_id = add_member(&owner, org, &email, || {
+    let member_id = add_member(&owner, org, &email, 1, || {
         assert_status(get_secret(&invited.client, org, &secret), "404");
     });
 
@@ -1016,8 +1028,15 @@ impl<'a> Entry<'a> {
             key,
             wrapped_key,
         };
+        // The one the organization was made with. The server lists collections in no fixed order.
         let collections = admin.client.get(&format!("/api/organizations/{}/collections", org.id)).unwrap();
-        let body = json!({ "cipher": body(&entry), "collectionIds": [collections["data"][0]["id"]] });
+        let default = collections["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|collection| decrypt(collection["name"].as_str().unwrap(), &org.key).unwrap() == "Default")
+            .expect("No collection Default");
+        let body = json!({ "cipher": body(&entry), "collectionIds": [default["id"]] });
         let created = admin.client.post("/api/ciphers/create", &body).unwrap();
         entry.id = created["id"].as_str().unwrap().to_owned();
         entry
@@ -1146,6 +1165,8 @@ fn outdated_warning(secret: &Uuid) -> String {
 
 const CHANGED_TOO: &str = "The vault entry was changed too.\n";
 const NOT_CHANGED: &str = "The vault entry was not changed. Open the web vault to choose.\n";
+const SAME_VALUE: &str = "The value is the same as before, so the vault entry was not written.\n";
+const NOTHING_RESTORED: &str = "The secret has the value of this version already. Nothing was restored.\n";
 
 /// What was printed on stdout and stderr by a command which worked.
 #[track_caller]
@@ -1246,6 +1267,46 @@ fn a_machine_changes_the_vault_entry_only_with_the_switch() {
         assert_eq!(entry.password(), "both again");
         assert_eq!(link_state(&admin, &secret), "synced");
     }
+}
+
+#[test]
+// The server needs the commit a0156606 of vaultwarden-sm ("valueChanged for machines") or a later one. An older one
+// ignores `valueChanged` and writes the vault entry again, so this test fails there.
+#[ignore = "needs a server with valueChanged for machines, commit a0156606 of vaultwarden-sm"]
+fn the_same_value_again_leaves_the_history_of_the_vault_entry() {
+    let (_, admin) = sign_up("nia");
+    let org = &admin.orgs[0];
+    let infra = admin.create_project(org, "infra").unwrap();
+    let (_, token) = machine(&admin, org, &infra, true);
+    let machine = MachineSession::login(&server(), &token).unwrap();
+    let entry = Entry::create(&admin, org, "first", true);
+    let secret = entry.connect(&infra, "DB_PASSWORD");
+    let id = secret.to_string();
+    let versions = || list_versions(&machine.client, &machine.org, &secret).unwrap();
+    let edit = |args: &[&str], stdin: &str| printed(&token, &[&["secret", "edit", &id], args].concat(), stdin).1;
+
+    assert_eq!(edit(&["--value"], "second"), CHANGED_TOO);
+    let (cipher, count) = (entry.get(), versions().len());
+    assert_eq!(cipher["passwordHistory"].as_array().unwrap().len(), 1);
+
+    assert_eq!(edit(&["--value"], "second"), SAME_VALUE);
+    assert_eq!((entry.get(), versions().len()), (cipher.clone(), count));
+
+    // The name changes all the same
+    assert_eq!(edit(&["--name", "DB_PASS", "--value"], "second"), SAME_VALUE);
+    let read = get_secret(&admin.client, org, &secret).unwrap();
+    assert_eq!((read.name.as_str(), read.value.as_deref()), ("DB_PASS", Some("second")));
+    assert_eq!((entry.get(), versions().len()), (cipher.clone(), count));
+
+    // A rollback to a version with the current value sends nothing
+    assert_eq!(edit(&["--value"], "third"), CHANGED_TOO);
+    assert_eq!(edit(&["--value"], "second"), CHANGED_TOO);
+    let current = versions().into_iter().find(|version| version.value.as_deref() == Some("second")).unwrap();
+    let (cipher, count) = (entry.get(), versions().len());
+    assert_eq!(cipher["passwordHistory"].as_array().unwrap().len(), 3);
+    let rolled = printed(&token, &["secret", "rollback", &id, &current.id], "");
+    assert_eq!(rolled, (String::new(), NOTHING_RESTORED.to_owned()));
+    assert_eq!((entry.get(), versions().len()), (cipher, count));
 }
 
 #[test]
@@ -1423,7 +1484,7 @@ fn a_secret_is_not_connected_to_another_organization() {
     let (email, admin) = sign_up("quinn");
     let (_, other) = sign_up("rosa");
     let (org, theirs) = (&admin.orgs[0], &other.orgs[0]);
-    add_member(&other, theirs, &email, || {});
+    add_member(&other, theirs, &email, 1, || {});
     // Again, since the organization key is loaded at login
     let admin = UserSession::login(&server(), &email, PASSWORD).unwrap();
     let org = admin.org(&org.id).unwrap();
@@ -1453,7 +1514,7 @@ fn a_personal_entry_only_counts_while_its_owner_is_an_admin() {
     let infra = owner.create_project(org, "infra").unwrap();
     let (_, token) = machine(&owner, org, &infra, false);
     let machine = MachineSession::login(&server(), &token).unwrap();
-    let member = add_member(&owner, org, &email, || {});
+    let member = add_member(&owner, org, &email, 1, || {});
     let secret = id(&create_secret(&owner.client, org, Some(&infra), "NAME", "value").unwrap());
 
     // The server can't read it, so any key does
@@ -1501,7 +1562,7 @@ fn a_personal_entry_only_counts_while_its_owner_is_an_admin() {
     admin.client.post(&format!("/api/organizations/{}/leave", org.id), &json!({})).unwrap();
     assert_connected(false);
     // Somebody who has left starts again without their connections
-    add_member(&owner, org, &email, || {});
+    add_member(&owner, org, &email, 1, || {});
     assert_connected(false);
 }
 
@@ -1513,20 +1574,26 @@ fn answers_to_changes_have_no_values() {
     let infra = admin.create_project(org, "infra").unwrap();
     let (_, token) = machine(&admin, org, &infra, false);
     let machine = MachineSession::login(&server(), &token).unwrap();
-    let sealed = encrypt("sealed", &org.key).unwrap();
 
-    for client in [&admin.client, &machine.client] {
-        let assert_no_values = |answer: Value| {
+    // Only a machine account gets a value or note back, and only what that request sent. bws needs that
+    for (client, echoed) in [(&admin.client, false), (&machine.client, true)] {
+        let assert_values = |answer: &Value, value: Option<&str>, note: Option<&str>| {
             assert!(answer["id"].is_string(), "{answer}");
-            assert!(answer.get("value").is_none() && answer.get("note").is_none(), "{answer}");
+            for (field, sent) in [("value", value), ("note", note)] {
+                let sent = sent.filter(|_| echoed);
+                assert_eq!(answer.get(field).and_then(Value::as_str), sent, "{field}: {answer}");
+            }
         };
-        let body = json!({ "key": sealed, "value": sealed, "note": sealed, "projectIds": [infra] });
+        let [value, note, new] = ["sealed", "a note", "new"].map(|text| encrypt(text, &org.key).unwrap());
+        let body = json!({ "key": value, "value": value, "note": note, "projectIds": [infra] });
         let created = client.post(&format!("/api/organizations/{}/secrets", org.id), &body).unwrap();
         let path = format!("/api/secrets/{}", created["id"].as_str().unwrap());
-        assert_no_values(created);
-        assert_no_values(client.put(&path, &json!({ "value": encrypt("new", &org.key).unwrap() })).unwrap());
+        assert_values(&created, Some(&value), Some(&note));
+        assert_values(&client.put(&path, &json!({ "value": new })).unwrap(), Some(&new), None);
         let version = client.get(&format!("{path}/versions")).unwrap()["data"][0]["id"].clone();
-        assert_no_values(client.put(&format!("{path}/versions/restore"), &json!({ "versionId": version })).unwrap());
+        let restored = client.put(&format!("{path}/versions/restore"), &json!({ "versionId": version })).unwrap();
+        // Nobody sends a value with this one, so nobody gets one back
+        assert_values(&restored, None, None);
     }
 }
 
@@ -1728,7 +1795,7 @@ fn a_collection_becomes_connected_secrets() {
     );
     assert_eq!(secrets().len(), 6);
 
-    // A name which the server finds too long: the others are still created
+    // A field name which the server finds too long: the others are still created
     note.save(&note_body(&note, &[(&"n".repeat(900), "refused value"), ("zone", "the zone")]));
     let output = connect(&["--yes"]);
     assert!(!output.status.success());
@@ -1736,6 +1803,7 @@ fn a_collection_becomes_connected_secrets() {
     assert!(printed_out.ends_with("Secrets created: 1. Values left out: 6.\n"), "{printed_out}");
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.starts_with("Error: SERVER_NOTE_NNN") && error.contains(": 400 "), "{error}");
+    assert!(error.contains("The field FieldName is not a valid encrypted string or is too long"), "{error}");
     assert!(error.ends_with("Error: Secrets not created: 1\n"), "{error}");
     assert!(!error.contains("refused value") && !printed_out.contains("the zone"), "{error}");
     assert_eq!(secrets().len(), 7);
@@ -2038,13 +2106,15 @@ fn fake_login() -> (Value, String) {
     (login, token.to_string())
 }
 
-/// Gives these answers, one for each request, and sends on what was asked: the first line and the authorization.
+/// Gives these answers, one for each request, and sends on what was asked: the first line and the authorization. A
+/// request beyond them gets a 500 and is sent on too, so that a test which counts sees it.
 fn serve(answers: Vec<(&'static str, Value)>) -> (String, Receiver<(String, String)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = format!("http://{}", listener.local_addr().unwrap());
     let (asked, requests) = mpsc::channel();
     std::thread::spawn(move || {
-        for (status, body) in answers {
+        let extra = std::iter::repeat_with(|| ("500 Internal Server Error", json!({ "message": "one too many" })));
+        for (status, body) in answers.into_iter().chain(extra) {
             let mut stream = BufReader::new(listener.accept().unwrap().0);
             let (mut length, mut first, mut authorization) = (0, String::new(), String::new());
             loop {
@@ -2128,6 +2198,119 @@ fn a_refused_saved_session_is_replaced_once() {
     assert_eq!(used, ["", &old, &old, "", &new, &new, &new, "", &new, "", &new]);
     assert_eq!(asked.iter().filter(|(line, _)| line.contains("/identity/")).count(), 4);
     std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_refused_login_after_a_saved_session_is_not_taken_for_an_outage() {
+    let (mut login, token) = fake_login();
+    login["expires_in"] = 3600.into();
+    let secret = Uuid::new_v4().to_string();
+    // What a machine of an organization which is off gets: the saved session is gone, and the login is refused
+    let (server, requests) = serve(vec![
+        ("200 OK", login),
+        ("200 OK", json!({ "data": [{ "id": secret, "error": null }] })),
+        ("404 Not Found", json!({ "message": "Resource not found." })),
+        // The list of the projects is not there either, so a login tells
+        ("404 Not Found", json!({ "message": "Resource not found." })),
+        ("400 Bad Request", json!({ "message": "Invalid access token" })),
+    ]);
+    let home = test_home(&Uuid::new_v4().to_string());
+    let delete = || {
+        at_home(env!("CARGO_BIN_EXE_vwsm"), &home)
+            .args(["secret", "delete", &secret])
+            .env("VWSM_SERVER", &server)
+            .env("VWSM_ACCESS_TOKEN", &token)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(stdout(&delete()), "");
+    let output = delete();
+    assert!(!output.status.success());
+    assert_eq!(String::from_utf8(output.stderr).unwrap(), "Error: /identity/connect/token: 400 Invalid access token\n");
+    // One login, and nothing is tried again after it was refused
+    let asked: Vec<_> = requests.try_iter().map(|(line, _)| line).collect();
+    assert_eq!(asked.len(), 5);
+    assert_eq!(asked[3], "GET /api/organizations/org/projects HTTP/1.1");
+    let saved = home.join(".local/state/vwsm");
+    assert_eq!(std::fs::read_dir(saved).unwrap().count(), 0, "the refused session is kept");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn secrets_which_are_not_there_cost_no_login() {
+    const MISSING: usize = 12;
+    let (mut login, token) = fake_login();
+    login["expires_in"] = 3600.into();
+    let secret = Uuid::new_v4().to_string();
+    let mut answers = vec![("200 OK", login), ("200 OK", json!({ "data": [{ "id": secret, "error": null }] }))];
+    for _ in 0..MISSING {
+        answers.push(("404 Not Found", json!({ "message": "Resource not found." })));
+        // The list of the projects is there, so the organization is on
+        answers.push(("200 OK", json!({ "data": [] })));
+    }
+    let (server, requests) = serve(answers);
+    let home = test_home(&Uuid::new_v4().to_string());
+    let delete = || {
+        at_home(env!("CARGO_BIN_EXE_vwsm"), &home)
+            .args(["secret", "delete", &secret])
+            .env("VWSM_SERVER", &server)
+            .env("VWSM_ACCESS_TOKEN", &token)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(stdout(&delete()), "");
+    for _ in 0..MISSING {
+        let output = delete();
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8(output.stderr).unwrap(), "Error: /api/secrets/delete: 404 Resource not found.\n");
+    }
+    let asked: Vec<_> = requests.try_iter().map(|(line, _)| line).collect();
+    assert_eq!(asked.iter().filter(|line| line.contains("/identity/")).count(), 1, "a missing secret costs a login");
+    assert_eq!(asked.len(), 2 + 2 * MISSING, "{asked:?}");
+    std::fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+#[ignore = "needs a server with the switch per organization"]
+fn an_organization_which_is_off_refuses_its_machines_and_only_an_owner_switches() {
+    let (owner, admin) = sign_up("olive");
+    let (other, _) = sign_up("otto");
+    let org = &admin.orgs[0];
+    let project = admin.create_project(org, "infra").unwrap();
+    let secret = id(&create_secret(&admin.client, org, Some(&project), "DB_PASSWORD", "kept").unwrap()).to_string();
+    let machine = admin.create_machine(org, "ci", &[(&project, false)]).unwrap();
+    let token = admin.create_token(org, &machine, "ci", None).unwrap();
+    // Invited and confirmed as an Admin
+    add_member(&admin, org, &other, 1, || {});
+
+    let get = |state_dir: Option<&str>| {
+        let mut command = vwsm_command();
+        command.envs(state_dir.map(|dir| ("VWSM_STATE_DIR", dir)));
+        run_vwsm(command, &token, &["secret", "get", &secret], "")
+    };
+    // Also saves a session
+    assert_eq!(stdout(&get(None)), "kept\n");
+
+    let refused = vwsm_admin(&other, &["disable", &org.id]);
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(!refused.status.success() && error.contains("/secrets-manager: 404 "), "{error}");
+    assert_eq!(stdout(&get(Some("none"))), "kept\n");
+
+    assert_eq!(stdout(&vwsm_admin(&owner, &["disable", &org.id])), "");
+    // With the saved session and without one
+    for state_dir in [None, Some("none"), None] {
+        let output = get(state_dir);
+        assert!(!output.status.success() && output.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            "Error: /identity/connect/token: 400 Invalid access token\n"
+        );
+    }
+    assert_token_refused(&token);
+    assert_status(list_projects(&admin.client, org), "404");
+
+    assert_eq!(stdout(&vwsm_admin(&owner, &["enable", &org.id])), "");
+    assert_eq!(stdout(&get(None)), "kept\n");
 }
 
 #[test]
@@ -2297,4 +2480,67 @@ fn several_lines_at_the_prompt_are_refused_and_never_reach_the_shell() {
             assert!(shown.contains("Send it through stdin") && shown.contains("status 1"), "{shown:?}");
         }
     }
+}
+
+#[test]
+#[ignore = "needs a server with access for members and groups"]
+fn person_access_is_given_listed_and_taken() {
+    let (email, admin) = sign_up("gina");
+    let (member_email, _) = sign_up("hugo");
+    let org = &admin.orgs[0];
+    let project = admin.create_project(org, "infra").unwrap();
+    let secret = id(&create_secret(&admin.client, org, Some(&project), "DB_PASSWORD", "value").unwrap());
+    let member_id = add_member(&admin, org, &member_email, 2, || {});
+    let group = json!({ "name": "Ops", "accessAll": false, "collections": [], "users": [member_id] });
+    admin.client.post(&format!("/api/organizations/{}/groups", org.id), &group).unwrap();
+    let member = UserSession::login(&server(), &member_email, PASSWORD).unwrap();
+    let member_org = member.org(&org.id).unwrap();
+    assert_status(get_secret(&member.client, member_org, &secret), "404");
+
+    let run = |command: &str, rest: &[&str]| vwsm_admin(&email, &[&[command, &org.id, &project], rest].concat());
+    let listed = || stdout(&run("list-access", &[]));
+    assert_eq!(listed(), "");
+    // The email without case
+    assert_eq!(stdout(&run("give-access", &["--member", &member_email.to_uppercase()])), "");
+    assert_eq!(listed(), format!("member  {member_email}  read\n"));
+    assert_eq!(get_secret(&member.client, member_org, &secret).unwrap().value.as_deref(), Some("value"));
+    assert_status(edit_secret(&member.client, member_org, &secret, None, Some("x"), None), "404");
+
+    assert_eq!(stdout(&run("give-access", &["--group", "Ops", "--write"])), "");
+    assert_eq!(listed(), format!("member  {member_email}  read\ngroup  Ops  write\n"));
+    edit_secret(&member.client, member_org, &secret, None, Some("newer"), None).unwrap();
+
+    // A member can't give access, also while the member sees the project and could write in it
+    let before = listed();
+    let output = vwsm_admin(&member_email, &["give-access", &org.id, &project, "--member", &member_email, "--write"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(listed(), before);
+
+    // A second time there is nothing to take, which is fine
+    for _ in 0..2 {
+        assert_eq!(stdout(&run("remove-access", &["--group", "Ops"])), "");
+    }
+    // Only the entry of the group is gone
+    assert_eq!(listed(), format!("member  {member_email}  read\n"));
+    assert!(get_secret(&member.client, member_org, &secret).is_ok());
+    for _ in 0..2 {
+        assert_eq!(stdout(&run("remove-access", &["--member", &member_email])), "");
+    }
+    assert_eq!(listed(), "");
+    assert_status(get_secret(&member.client, member_org, &secret), "404");
+
+    for who in [["--member", "nobody@example.com"], ["--group", "ops"]] {
+        for command in ["give-access", "remove-access"] {
+            let output = run(command, &who);
+            assert_eq!(output.status.code(), Some(1), "{command} {who:?}");
+        }
+    }
+    // Two groups with one name
+    let again = json!({ "name": "Ops", "accessAll": false, "collections": [], "users": [] });
+    admin.client.post(&format!("/api/organizations/{}/groups", org.id), &again).unwrap();
+    assert_eq!(run("give-access", &["--group", "Ops"]).status.code(), Some(1));
+    // Nor without any access
+    let output = vwsm_admin(&member_email, &["give-access", &org.id, &project, "--member", &member_email]);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(listed(), "");
 }

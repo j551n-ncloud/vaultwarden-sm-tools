@@ -224,7 +224,10 @@ worldTest("hidden characters of a machine are pointed out", async ({ page, openV
   await openVault();
   await dialog(page, USE_IN_VAULT).waitFor();
   assert.equal(await warning.count(), 0);
+  // "Later" starts the next sync at once. A reload in the middle of it would break off its request, which is logged
+  const again = page.waitForResponse((response) => response.request().method() === "GET" && response.url().endsWith(`/api/secrets/${id}`));
   await button(dialog(page, USE_IN_VAULT), "Later").click();
+  await (await again).finished();
   await vwsm(token, ["secret", "edit", id, "--value"], "pass\u202eword");
   await openVault();
   await warning.waitFor();

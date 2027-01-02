@@ -3,6 +3,8 @@
 These tests use the web vault in a real browser, like a person.
 Each run starts its own Vaultwarden with an empty data folder. The tests do not use your server or your data.
 
+The Secrets Manager of a new organization is off. `helpers.mjs` switches it on for each organization that it makes.
+
 The tests also run `vwsm`. They show that the web vault, the server and `vwsm` operate together.
 The encryption in `helpers.mjs` does not use code of the web vault. Thus the tests find errors in the encryption of the web vault.
 
@@ -68,9 +70,26 @@ To run only one file, add its path: `node web-vault-tests/run.mjs web-vault-test
 
 | Setting | Meaning |
 |---|---|
+| `ORG_GROUPS_ENABLED` | Whether the server has groups on. The default is `true` |
 | `PORT` | The port of the server. The default is 8395 |
 | `WORK` | An empty folder for the data, the log and the screenshots. The default is a new temporary folder |
 | `IMAGE` | The name of a Docker image. The tests then use this image, not `VAULTWARDEN` and `WEB_VAULT_FOLDER` |
+| `DATABASE_URL` | Only with `IMAGE`. The database that the server of the image uses. The default is SQLite |
+| `DOCKER_NETWORK` | Only with `IMAGE`. The Docker network of the container, to reach this database |
+
+With `IMAGE`, a run of all tests leaves out `damaged.test.mjs`, `events.test.mjs` and `helpers.test.mjs`.
+These files open the SQLite database.
+
+To run the tests with MySQL, MariaDB and PostgreSQL, use [`databases.mjs`](../release/README.md#test-our-image).
+
+The files `at-once-*.test.mjs` send requests at the same time, many times each.
+Each loop fails if one of the possible orders of the requests never happened.
+
+The file `without-groups.mjs` tests a server with groups off. A run of all tests does not include it.
+It writes a group into the database of the server, because the server cannot make one with groups off.
+The script `release/check.sh browser` runs it. To run it without the script, do this step:
+
+- Run `ORG_GROUPS_ENABLED=false node web-vault-tests/run.mjs web-vault-tests/without-groups.mjs`.
 
 You can start two runs at the same time. Use a different `PORT` and `WORK` for each run.
 

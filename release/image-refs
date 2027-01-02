@@ -1,0 +1,4 @@
+# The commits which a tag image-* builds, see README.md. Full commit ids only, and only commits you reviewed.
+# All zeros: nothing is chosen yet, and the workflow stops.
+server=0000000000000000000000000000000000000000
+web-vault=0000000000000000000000000000000000000000

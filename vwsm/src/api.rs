@@ -16,12 +16,12 @@ use bitwarden_crypto::{
 };
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use ureq::http::StatusCode;
+use ureq::{http::StatusCode, tls::TlsConfig};
 use url::{Host, Url};
 use uuid::Uuid;
 
 use crate::{
-    certificate, collection,
+    certificate, collection, names, settings,
     state::{Session, Store},
     token::{AccessToken, Seed},
 };
@@ -45,6 +45,10 @@ pub struct Client {
 
 /// What it takes to log in again if the server doesn't accept a saved session any more.
 struct Saved {
+    /// The organization of the machine account
+    org: String,
+    /// Whether a 404 was looked into already, which is done once
+    checked: OnceLock<()>,
     id: String,
     client_secret: String,
     store: Store,
@@ -60,7 +64,13 @@ impl Client {
             .http_status_as_error(false)
             .accept("application/json")
             .max_redirects(0)
-            .https_only(server.starts_with("https://"));
+            .https_only(server.starts_with("https://"))
+            // An unattended job must never hang
+            .timeout_connect(Some(settings::CONNECT_TIMEOUT))
+            .timeout_global(Some(settings::timeout()?));
+        if let Some(roots) = settings::roots()? {
+            config = config.tls_config(TlsConfig::builder().root_certs(roots).build());
+        }
         if is_loopback {
             // http through a proxy would leave this computer unencrypted
             config = config.proxy(None);
@@ -112,6 +122,8 @@ impl Client {
 
     /// Makes the request once more after a new login, but only if it was refused with a saved session: the token may be
     /// revoked, the server restarted or the clock wrong. A 401 means that nothing was done.
+    ///
+    /// An organization which was switched off has no paths, so a saved session gets 404, see [`Self::check_switched_off`].
     fn call(
         &self,
         path: &str,
@@ -129,25 +141,46 @@ impl Client {
                 saved.store.save(&session, expires_in);
             }
             response = request(Some(saved.renewed.get_or_init(|| session.bearer)))?;
+        } else if response.status() == StatusCode::NOT_FOUND
+            && renewed.is_none()
+            && let Some(saved) = &self.saved
+        {
+            self.check_switched_off(saved)?;
         }
         parse(path, response)
     }
 
+    /// After a 404: is it that, or is the whole organization off? Most of the time something is just not there, and logins
+    /// are limited. So the list of projects is asked first, which only answers 404 for an organization which is off, and
+    /// only then a login tells. An error only if that login is refused: the 404 stays otherwise, and nothing is made
+    /// twice.
+    fn check_switched_off(&self, saved: &Saved) -> Result<()> {
+        if saved.checked.set(()).is_err() {
+            return Ok(());
+        }
+        let url = format!("{}/api/organizations/{}/projects", self.server, saved.org);
+        let bearer = self.bearer.as_deref().unwrap_or_default();
+        let list = self.agent.get(url).header("Authorization", format!("Bearer {bearer}")).call();
+        if !list.is_ok_and(|list| list.status() == StatusCode::NOT_FOUND) {
+            return Ok(());
+        }
+        let form = machine_form(&saved.id, &saved.client_secret);
+        let Ok((status, json)) = self.request_login(&form) else {
+            return Ok(());
+        };
+        if status == StatusCode::BAD_REQUEST {
+            saved.store.remove();
+            return check_login(status, &json, &form);
+        }
+        Ok(())
+    }
+
     /// The session and for how many seconds it is valid, if the server says so.
     fn machine_login(&self, id: &str, client_secret: &str) -> Result<(Session, Option<i64>)> {
-        let form = [
-            ("grant_type", "client_credentials"),
-            ("scope", "api.secrets"),
-            ("client_id", id),
-            ("client_secret", client_secret),
-        ];
+        let form = machine_form(id, client_secret);
         let (status, json) = self.request_login(&form)?;
         check_login(status, &json, &form)?;
-        let session = Session {
-            bearer: text(&json, "access_token")?.to_owned(),
-            encrypted_payload: text(&json, "encrypted_payload")?.to_owned(),
-        };
-        Ok((session, json["expires_in"].as_i64()))
+        machine_session(&json)
     }
 
     fn request_login(&self, form: &[(&str, &str)]) -> Result<(StatusCode, Value)> {
@@ -216,6 +249,23 @@ impl Client {
         };
         Ok(rpassword::prompt_password(prompt)?)
     }
+}
+
+fn machine_form<'a>(id: &'a str, client_secret: &'a str) -> [(&'a str, &'a str); 4] {
+    [
+        ("grant_type", "client_credentials"),
+        ("scope", "api.secrets"),
+        ("client_id", id),
+        ("client_secret", client_secret),
+    ]
+}
+
+fn machine_session(json: &Value) -> Result<(Session, Option<i64>)> {
+    let session = Session {
+        bearer: text(json, "access_token")?.to_owned(),
+        encrypted_payload: text(json, "encrypted_payload")?.to_owned(),
+    };
+    Ok((session, json["expires_in"].as_i64()))
 }
 
 fn check_login(status: StatusCode, json: &Value, form: &[(&str, &str)]) -> Result<()> {
@@ -440,6 +490,10 @@ pub enum Vault {
     NotConnected,
     Changed,
     NotChanged,
+    /// Connected, and the new value is the stored one, so neither was written
+    SameValue,
+    /// A rollback to the current value, so nothing was sent
+    NothingToRestore,
 }
 
 impl Vault {
@@ -452,6 +506,16 @@ impl Vault {
             Self::NotConnected
         }
     }
+}
+
+/// Whether the secret stores this value already. One which can't be read counts as another one. The time the comparison
+/// takes only depends on the lengths, not on how much of the values is equal.
+fn is_stored(secret: &Value, org_key: &SymmetricCryptoKey, value: &str) -> bool {
+    let Some(Ok(stored)) = secret["value"].as_str().map(|stored| decrypt(stored, org_key)) else {
+        return false;
+    };
+    let difference = stored.bytes().zip(value.bytes()).fold(0, |difference, (a, b)| difference | (a ^ b));
+    stored.len() == value.len() && std::hint::black_box(difference) == 0
 }
 
 pub struct Org {
@@ -521,6 +585,16 @@ impl UserSession {
 
     pub fn org(&self, id: &str) -> Result<&Org> {
         self.orgs.iter().find(|org| org.id == id).ok_or_else(|| anyhow!("You are not in that organization"))
+    }
+
+    /// Switches the Secrets Manager of the organization on or off, which only an Owner can. Nothing is deleted.
+    pub fn switch_secrets_manager(&self, org: &Org, enabled: bool) -> Result<()> {
+        let path = format!("/api/organizations/{}/secrets-manager", org.id);
+        let answer = self.client.put(&path, &json!({ "enabled": enabled }))?;
+        if answer["enabled"] != enabled {
+            bail!("The server did not switch the Secrets Manager")
+        }
+        Ok(())
     }
 
     pub fn create_project(&self, org: &Org, name: &str) -> Result<String> {
@@ -679,6 +753,149 @@ impl UserSession {
         }
     }
 
+    /// Id of the membership and email, of everybody in the organization.
+    fn members(&self, org: &Org) -> Result<Vec<(String, String)>> {
+        let list = self.client.get(&format!("/api/organizations/{}/users", org.id))?;
+        data(&list)?.iter().map(|m| Ok((text(m, "id")?.to_owned(), text(m, "email")?.to_owned()))).collect()
+    }
+
+    /// Id and name. The server knows these names. It answers none while groups are off.
+    fn groups(&self, org: &Org) -> Result<Vec<(String, String)>> {
+        let list = self.client.get(&format!("/api/organizations/{}/groups", org.id))?;
+        data(&list)?.iter().map(|g| Ok((text(g, "id")?.to_owned(), text(g, "name")?.to_owned()))).collect()
+    }
+
+    /// The id, and the name as the server has it. Emails are compared without case, group names exactly, see
+    /// [`names::choose`] for names which look the same.
+    fn grantee_entry(&self, org: &Org, grantee: Grantee) -> Result<(String, String)> {
+        let all = match grantee {
+            Grantee::Member(_) => self.members(org)?,
+            Grantee::Group(_) => self.groups(org)?,
+        };
+        let (kind, called, wanted) = match grantee {
+            Grantee::Member(email) => ("member", "email", email),
+            Grantee::Group(name) => ("group", "name", name),
+        };
+        let stored: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
+        match names::choose(&stored, wanted, matches!(grantee, Grantee::Member(_))) {
+            names::Chosen::One(at) => Ok(all[at].clone()),
+            names::Chosen::Several(found) => bail!(
+                "More than one {kind} has the {called} {wanted}, or one which looks the same. Give one of these: {}",
+                found.join(", ")
+            ),
+            names::Chosen::Missing(alike) => {
+                let mut message = format!("There is no {kind} {wanted} in the organization {}", org.id);
+                if matches!(grantee, Grantee::Group(_)) {
+                    message.push_str(", or groups are off");
+                }
+                if !alike.is_empty() {
+                    message.push_str(&format!(". Names which only look like it: {}", alike.join(", ")));
+                }
+                bail!(message)
+            }
+        }
+    }
+
+    /// Gives a member or a group access to the project, or changes it. `None` takes it away. The other entries stay.
+    pub fn set_access(&self, org: &Org, project: &str, grantee: Grantee, write: Option<bool>) -> Result<()> {
+        const CHANGED: &str = "The members or groups changed meanwhile, nothing was changed. Run the command again";
+        self.check_in_org(org, "projects", project, "project")?;
+        let path = format!("/api/projects/{project}/granted-policies");
+        let mut first: Option<String> = None;
+        loop {
+            let mut access = ProjectAccess::from_json(&self.client.get(&path)?)?;
+            // Also before the second try: the name may belong to another one by now, and the one which had it before
+            // must not get anything
+            let found = self.grantee_entry(org, grantee);
+            let (id, name) = if first.is_some() {
+                found.context(CHANGED)?
+            } else {
+                found?
+            };
+            if first.as_ref().is_some_and(|first| *first != id) {
+                bail!(CHANGED);
+            }
+            let entries = match grantee {
+                Grantee::Member(_) => &mut access.members,
+                Grantee::Group(_) => &mut access.groups,
+            };
+            let old = entries.iter().find(|(other, _)| *other == id).map(|&(_, write)| write);
+            // The server would change nothing either
+            if old == write {
+                return Ok(());
+            }
+            entries.retain(|(other, _)| *other != id);
+            entries.extend(write.map(|write| (id.clone(), write)));
+            let mut body = access.request(&id, &name);
+            // A removed entry is not among the others, so what is taken away is said, with the name it was chosen by
+            if write.is_none() {
+                let removed = match grantee {
+                    Grantee::Member(_) => "userRemovedPolicyRequests",
+                    Grantee::Group(_) => "groupRemovedPolicyRequests",
+                };
+                body[removed] = json!([{ "grantedId": id, "expectedName": name }]);
+            }
+            match self.client.put(&path, &body) {
+                Err(error) if is_conflict(&error) => {
+                    if first.is_some() {
+                        return Err(error.context(CHANGED));
+                    }
+                    first = Some(id);
+                }
+                result => return result.map(|_| ()),
+            }
+        }
+    }
+
+    /// Who has access to the project: the members by email, then the groups by name.
+    pub fn list_access(&self, org: &Org, project: &str) -> Result<Vec<AccessEntry>> {
+        self.check_in_org(org, "projects", project, "project")?;
+        // The entries are read first and the names after them, so one can be removed in between. Then all is read again
+        for _ in 0..2 {
+            if let Some(entries) = self.access_entries(org, project)? {
+                return Ok(entries);
+            }
+        }
+        bail!("The members or groups changed while they were read. Run the command again")
+    }
+
+    /// `None` if there is an entry without a name.
+    fn access_entries(&self, org: &Org, project: &str) -> Result<Option<Vec<AccessEntry>>> {
+        let access = ProjectAccess::from_json(&self.client.get(&format!("/api/projects/{project}/granted-policies"))?)?;
+        let named = |kind: &'static str, entries: Vec<(String, bool)>, all: Vec<(String, String)>| {
+            let mut named = entries
+                .into_iter()
+                .map(|(id, write)| {
+                    let at = all.iter().position(|(other, _)| *other == id)?;
+                    let stored: Vec<&str> = all.iter().map(|(_, name)| name.as_str()).collect();
+                    Some(AccessEntry {
+                        kind,
+                        name: all[at].1.clone(),
+                        // Among all of the organization, also those without an entry
+                        printed: names::listed(&stored, at, kind == "member"),
+                        write,
+                    })
+                })
+                .collect::<Option<Vec<_>>>()?;
+            named.sort_by(|a, b| a.name.cmp(&b.name));
+            Some(named)
+        };
+        let mut all = Vec::new();
+        if !access.members.is_empty() {
+            let Some(members) = named("member", access.members, self.members(org)?) else {
+                return Ok(None);
+            };
+            all.extend(members);
+        }
+        if !access.groups.is_empty() {
+            let Some(groups) = named("group", access.groups, self.groups(org)?) else {
+                return Ok(None);
+            };
+            all.extend(groups);
+        }
+        Ok(Some(all))
+    }
+
     pub fn create_token(
         &self,
         org: &Org,
@@ -793,6 +1010,76 @@ fn grants(projects: &[(&str, bool)]) -> Vec<Value> {
     projects.iter().map(|(id, write)| json!({ "grantedId": id, "read": true, "write": write })).collect()
 }
 
+fn borrowed(entries: &[(String, bool)]) -> Vec<(&str, bool)> {
+    entries.iter().map(|(id, write)| (id.as_str(), *write)).collect()
+}
+
+/// A member, by email, or a group, by name.
+#[derive(Clone, Copy)]
+pub enum Grantee<'a> {
+    Member(&'a str),
+    Group(&'a str),
+}
+
+/// One who has access to a project.
+#[derive(Debug, PartialEq, Eq)]
+pub struct AccessEntry {
+    /// `member` or `group`
+    pub kind: &'static str,
+    /// Email of the member or name of the group
+    pub name: String,
+    pub write: bool,
+    /// The name as [`names::listed`] writes it
+    pub printed: String,
+}
+
+/// The entries of a project: the id of the membership or group, and whether it allows writing.
+struct ProjectAccess {
+    members: Vec<(String, bool)>,
+    groups: Vec<(String, bool)>,
+    version: String,
+}
+
+impl ProjectAccess {
+    /// All entries, as the server replaces all of them, and only if nobody changed them since they were read. The one of
+    /// `id`, which is added or changed, also says which name it was chosen by: the server refuses it if that one has
+    /// another name by now. A rename alone does not change the version.
+    fn request(&self, id: &str, name: &str) -> Value {
+        let named = |entries: &[(String, bool)]| {
+            let mut all = grants(&borrowed(entries));
+            for entry in all.iter_mut().filter(|entry| entry["grantedId"] == id) {
+                entry["expectedName"] = name.into();
+            }
+            all
+        };
+        json!({
+            "userGrantedPolicyRequests": named(&self.members),
+            "groupGrantedPolicyRequests": named(&self.groups),
+            "lastKnownAccessVersion": self.version,
+        })
+    }
+
+    /// An entry which can't be read is an error: leaving it out would take it away at the next change.
+    fn from_json(access: &Value) -> Result<Self> {
+        let entries = |list: &str, id: &str| -> Result<Vec<(String, bool)>> {
+            access[list]
+                .as_array()
+                .ok_or_else(|| anyhow!("The answer has no {list}"))?
+                .iter()
+                .map(|entry| {
+                    let write = entry["write"].as_bool().ok_or_else(|| anyhow!("The answer has no write"))?;
+                    Ok((text(entry, id)?.to_owned(), write))
+                })
+                .collect()
+        };
+        Ok(Self {
+            members: entries("userGrantedPolicies", "organizationUserId")?,
+            groups: entries("groupGrantedPolicies", "groupId")?,
+            version: text(access, "accessVersion")?.to_owned(),
+        })
+    }
+}
+
 /// The id of each project of an access, with whether it allows writing. An entry which can't be read is an error:
 /// leaving it out would take it away at the next change.
 fn policies(access: &Value) -> Result<Vec<(String, bool)>> {
@@ -905,6 +1192,8 @@ impl MachineSession {
         {
             client.bearer = Some(bearer);
             client.saved = Some(Saved {
+                org: org.id.clone(),
+                checked: OnceLock::new(),
                 id,
                 client_secret,
                 store,
@@ -1040,7 +1329,9 @@ impl SecretList {
 /// Only sends what changes, so it can't undo what somebody else changes at the same time. With `if_revision`, the server
 /// refuses it with 409 if the secret was changed since then.
 ///
-/// A new value is also for the connected vault entry, which needs the secret to be read first.
+/// A new value is also for the connected vault entry, which needs the secret to be read first. The same value again is
+/// marked with `valueChanged: false`, so that it doesn't push older values out of the history of the secret and of the
+/// entry. The server can't see that itself, since every encryption looks different.
 pub fn edit_secret(
     client: &Client,
     org: &Org,
@@ -1050,6 +1341,8 @@ pub fn edit_secret(
     if_revision: Option<DateTime<Utc>>,
 ) -> Result<Vault> {
     let mut body = json!({});
+    let mut is_same = false;
+    let mut read_revision = None;
     if let Some(name) = name {
         body["key"] = encrypt(name, &org.key)?.into();
     }
@@ -1060,12 +1353,22 @@ pub fn edit_secret(
         if let Some(password) = vault_password(&secret, &org.key, value)? {
             body["vaultPassword"] = password;
         }
+        is_same = is_stored(&secret, &org.key, value);
+        if is_same {
+            body["valueChanged"] = false.into();
+            read_revision = secret["revisionDate"].as_str().map(str::to_owned);
+        }
     }
-    if let Some(revision) = if_revision {
-        body["lastKnownRevisionDate"] = format_date(revision).into();
+    // Without one of the caller: the value which was compared must still be the stored one
+    if let Some(revision) = if_revision.map(format_date).or(read_revision) {
+        body["lastKnownRevisionDate"] = revision.into();
     }
     let answer = client.put(&format!("/api/secrets/{id}"), &body)?;
-    Ok(value.map_or(Vault::NotConnected, |_| Vault::from_answer(&answer)))
+    Ok(match value.map(|_| Vault::from_answer(&answer)) {
+        Some(Vault::NotChanged) if is_same => Vault::SameValue,
+        Some(vault) => vault,
+        None => Vault::NotConnected,
+    })
 }
 
 /// Moves it to the trash.
@@ -1103,16 +1406,18 @@ pub fn list_versions(client: &Client, org: &Org, id: &Uuid) -> Result<Vec<Versio
 }
 
 /// Makes the value of that version the current one again, also in the connected vault entry if the server allows that.
+/// Nothing is sent if it is the current one already.
 pub fn restore_version(client: &Client, org: &Org, id: &Uuid, version: &Uuid) -> Result<Vault> {
     let mut body = json!({ "versionId": version });
     let secret = client.get(&format!("/api/secrets/{id}"))?;
-    if secret["vaultEntry"]["mayChange"] == true {
-        // A version never changes, so this is the value the server restores
-        let wanted = version.to_string();
-        let value = list_versions(client, org, id)?.into_iter().find(|v| v.id == wanted).and_then(|v| v.value);
-        if let Some(value) = value
-            && let Some(password) = vault_password(&secret, &org.key, &value)?
-        {
+    // A version never changes, so this is the value the server restores
+    let wanted = version.to_string();
+    let value = list_versions(client, org, id)?.into_iter().find(|v| v.id == wanted).and_then(|v| v.value);
+    if let Some(value) = value {
+        if is_stored(&secret, &org.key, &value) {
+            return Ok(Vault::NothingToRestore);
+        }
+        if let Some(password) = vault_password(&secret, &org.key, &value)? {
             body["vaultPassword"] = password;
         }
     }
@@ -1186,6 +1491,47 @@ mod tests {
 
     use super::*;
 
+    /// Both protections are the crate's, so these notice if a new version of it drops them.
+    #[test]
+    fn a_ciphertext_without_or_with_a_wrong_mac_is_refused() {
+        let key = SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::Aes256CbcHmac);
+        let sealed = encrypt("value", &key).unwrap();
+        assert_eq!(decrypt(&sealed, &key).unwrap(), "value");
+        let parts: Vec<&str> = sealed.strip_prefix("2.").unwrap().split('|').collect();
+        let other = encrypt("other", &key).unwrap();
+        let other_mac = other.rsplit('|').next().unwrap();
+        assert!(decrypt(&format!("2.{}|{}|{other_mac}", parts[0], parts[1]), &key).is_err());
+        // The same without the MAC, as the old type which has none
+        assert!(decrypt(&format!("0.{}|{}", parts[0], parts[1]), &key).is_err());
+    }
+
+    /// The server names the cost of the key derivation. One which is too low would make the hash, which is sent to it,
+    /// cheap to guess.
+    #[test]
+    fn a_cheap_key_derivation_is_refused() {
+        let number = |n| NonZeroU32::new(n).unwrap();
+        let derive = |kdf| MasterKey::derive("password", "a@example.com", &kdf);
+        assert!(
+            derive(Kdf::PBKDF2 {
+                iterations: number(4999)
+            })
+            .is_err()
+        );
+        assert!(
+            derive(Kdf::PBKDF2 {
+                iterations: number(1)
+            })
+            .is_err()
+        );
+        let argon = |iterations, memory| Kdf::Argon2id {
+            iterations: number(iterations),
+            memory: number(memory),
+            parallelism: number(1),
+        };
+        assert!(derive(argon(1, 64)).is_err());
+        assert!(derive(argon(3, 1)).is_err());
+    }
+
     #[test]
     fn a_bulk_answer_must_name_the_id_without_an_error() {
         let answer = json!({ "data": [{ "id": "a", "error": null }, { "id": "b", "error": "access denied" }] });
@@ -1194,6 +1540,35 @@ mod tests {
         assert!(check_bulk(&answer, "c").is_err());
         assert!(check_bulk(&json!({ "data": [] }), "a").is_err());
         assert!(check_bulk(&Value::Null, "a").is_err());
+    }
+
+    #[test]
+    fn only_the_added_or_changed_entry_is_sent_with_its_name() {
+        let access = ProjectAccess {
+            members: vec![("m1".into(), false), ("m2".into(), true)],
+            groups: vec![("g1".into(), true)],
+            version: "v".into(),
+        };
+        let body = access.request("g1", "Developers");
+        assert_eq!(
+            body,
+            json!({
+                "userGrantedPolicyRequests": [
+                    { "grantedId": "m1", "read": true, "write": false },
+                    { "grantedId": "m2", "read": true, "write": true },
+                ],
+                "groupGrantedPolicyRequests": [
+                    { "grantedId": "g1", "read": true, "write": true, "expectedName": "Developers" },
+                ],
+                "lastKnownAccessVersion": "v",
+            })
+        );
+        assert_eq!(
+            access.request("m2", "b@example.com")["userGrantedPolicyRequests"][1]["expectedName"],
+            "b@example.com"
+        );
+        // After a removal the entry is not there, so no name goes along
+        assert!(!access.request("gone", "x").to_string().contains("expectedName"));
     }
 
     #[test]
@@ -1465,10 +1840,63 @@ mod tests {
         let password = requests[2].1["vaultPassword"]["password"].as_str().unwrap();
         assert_eq!(decrypt(password, &own).unwrap(), "wanted");
 
-        // Without the switch, the versions aren't needed
-        let (client, server) = ok(&[secret(&org, "old", false, Value::Null), json!({ "connected": true })]);
+        // Without the switch, nothing goes to the entry
+        let versions = json!({ "data": [version_json(version, "wanted")] });
+        let (client, server) = ok(&[secret(&org, "old", false, Value::Null), versions, json!({ "connected": true })]);
         assert_eq!(restore_version(&client, &org, &id, &version).unwrap(), Vault::NotChanged);
-        assert_eq!(server.join().unwrap()[1].1, json!({ "versionId": version }));
+        assert_eq!(server.join().unwrap()[2].1, json!({ "versionId": version }));
+    }
+
+    #[test]
+    fn the_same_value_is_not_written_again() {
+        let (org, id, own) = (org(), Uuid::from_u128(1), new_key());
+        let read = || {
+            let mut read = secret(&org, "same", false, entry(&org, Some(&own), None, true));
+            read["revisionDate"] = "2026-12-30T00:00:00.000001Z".into();
+            read
+        };
+        let answer = |connected| json!({ "vaultEntryChanged": false, "connected": connected });
+        for (connected, expected) in [(true, Vault::SameValue), (false, Vault::NotConnected)] {
+            let (client, server) = ok(&[read(), answer(connected)]);
+            let vault = edit_secret(&client, &org, &id, Some("NEW_NAME"), Some("same"), None).unwrap();
+            assert_eq!(vault, expected);
+            let body = &server.join().unwrap()[1].1;
+            assert_eq!(body["valueChanged"], false);
+            // If somebody else changes the value in between, the server refuses instead of keeping theirs silently
+            assert_eq!(body["lastKnownRevisionDate"], "2026-12-30T00:00:00.000001Z");
+            assert_eq!(decrypt(body["key"].as_str().unwrap(), &org.key).unwrap(), "NEW_NAME");
+            // An older server ignores `valueChanged` and gets everything as before
+            assert!(body["value"].is_string() && body["vaultPassword"].is_object(), "{body}");
+        }
+
+        // The revision of the caller counts, and an older server which did change the entry is believed
+        let (client, server) = ok(&[read(), json!({ "vaultEntryChanged": true, "connected": true })]);
+        let seen: DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
+        assert_eq!(edit_secret(&client, &org, &id, None, Some("same"), Some(seen)).unwrap(), Vault::Changed);
+        assert_eq!(server.join().unwrap()[1].1["lastKnownRevisionDate"], format_date(seen));
+
+        // Another value, one which only starts the same, and a stored one which can't be decrypted are written
+        let mut broken = read();
+        broken["value"] = "2.x".into();
+        for (read, value) in [(read(), "other"), (read(), "sam"), (read(), "same "), (broken, "same")] {
+            let (client, server) = ok(&[read, answer(true)]);
+            assert_eq!(edit_secret(&client, &org, &id, None, Some(value), None).unwrap(), Vault::NotChanged);
+            let body = &server.join().unwrap()[1].1;
+            assert_eq!(body.get("valueChanged"), None, "{value:?}");
+            assert_eq!(body.get("lastKnownRevisionDate"), None, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_rollback_to_the_current_value_sends_nothing() {
+        let (org, id, version) = (org(), Uuid::from_u128(1), Uuid::from_u128(2));
+        let versions = json!({ "data": [{
+            "id": version, "value": encrypt("same", &org.key).unwrap(), "versionDate": "2026-12-31T00:00:00Z",
+        }] });
+        // Only two answers, so a third request would fail
+        let (client, server) = ok(&[secret(&org, "same", false, entry(&org, None, None, true)), versions]);
+        assert_eq!(restore_version(&client, &org, &id, &version).unwrap(), Vault::NothingToRestore);
+        assert_eq!(server.join().unwrap().len(), 2);
     }
 
     #[test]
@@ -1671,6 +2099,202 @@ mod tests {
             name: String::new(),
             key: SymmetricCryptoKey::make(bitwarden_crypto::SymmetricKeyAlgorithm::Aes256CbcHmac),
         }
+    }
+
+    fn user(server: Client) -> UserSession {
+        UserSession {
+            client: server,
+            orgs: Vec::new(),
+        }
+    }
+
+    fn entries(members: &[(&str, bool)], groups: &[(&str, bool)], version: &str) -> Value {
+        let list = |id: &str, all: &[(&str, bool)]| -> Vec<Value> {
+            all.iter().map(|(of, write)| json!({ id: of, "read": true, "write": write })).collect()
+        };
+        json!({
+            "userGrantedPolicies": list("organizationUserId", members),
+            "groupGrantedPolicies": list("groupId", groups),
+            "accessVersion": version,
+        })
+    }
+
+    #[test]
+    fn an_entry_is_changed_among_the_others_and_a_conflict_is_tried_once_more() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let members = json!({ "data": [{ "id": "m1", "email": "ben@example.com" }] });
+        let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
+        let (client, server) = answers(vec![
+            http("200 OK", "", &projects),
+            http("200 OK", "", &entries(&[("m2", false)], &[("g", true)], "v1")),
+            http("200 OK", "", &members),
+            conflict.clone(),
+            http("200 OK", "", &entries(&[("m1", false)], &[], "v2")),
+            http("200 OK", "", &members),
+            http("200 OK", "", &entries(&[], &[], "v3")),
+        ]);
+        user(client).set_access(&org(), "p", Grantee::Member("Ben@Example.com"), Some(true)).unwrap();
+        let requests = server.join().unwrap();
+        let entry = |id: &str, write: bool| json!({ "grantedId": id, "read": true, "write": write });
+        // The changed entry says its name as the server has it, the others say none
+        let named = |id: &str, write: bool| json!({ "grantedId": id, "read": true, "write": write, "expectedName": "ben@example.com" });
+        assert_eq!(
+            requests[3].1,
+            json!({
+                "userGrantedPolicyRequests": [entry("m2", false), named("m1", true)],
+                "groupGrantedPolicyRequests": [entry("g", true)],
+                "lastKnownAccessVersion": "v1",
+            })
+        );
+        assert_eq!(
+            requests[6].1,
+            json!({
+                "userGrantedPolicyRequests": [named("m1", true)],
+                "groupGrantedPolicyRequests": [],
+                "lastKnownAccessVersion": "v2",
+            })
+        );
+
+        // A second conflict is the error
+        let access = http("200 OK", "", &entries(&[], &[], "v1"));
+        let (client, _server) = answers(vec![
+            http("200 OK", "", &projects),
+            access.clone(),
+            http("200 OK", "", &members),
+            conflict.clone(),
+            access,
+            http("200 OK", "", &members),
+            conflict,
+        ]);
+        let error = user(client).set_access(&org(), "p", Grantee::Member("ben@example.com"), Some(false)).unwrap_err();
+        assert!(is_conflict(&error), "{error}");
+    }
+
+    #[test]
+    fn taking_away_what_is_not_there_changes_nothing() {
+        let (client, server) = ok(&[
+            json!({ "data": [{ "id": "p" }] }),
+            entries(&[], &[], "v1"),
+            json!({ "data": [{ "id": "g", "name": "Ops" }] }),
+        ]);
+        user(client).set_access(&org(), "p", Grantee::Group("Ops"), None).unwrap();
+        assert_eq!(server.join().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn what_is_taken_away_is_named_and_a_conflict_about_it_ends_if_the_name_means_another_one() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let given = http("200 OK", "", &entries(&[("m", true)], &[("1", true)], "v1"));
+        let groups = http("200 OK", "", &json!({ "data": [{ "id": "1", "name": "Ops" }] }));
+        let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
+        let done = http("200 OK", "", &entries(&[], &[], "v2"));
+        let members = http("200 OK", "", &json!({ "data": [{ "id": "m", "email": "ben@example.com" }] }));
+        for (grantee, list, removed, expected) in [
+            (Grantee::Group("Ops"), groups.clone(), "groupRemovedPolicyRequests", ("1", "Ops")),
+            (Grantee::Member("BEN@example.com"), members, "userRemovedPolicyRequests", ("m", "ben@example.com")),
+        ] {
+            let (client, server) = answers(vec![http("200 OK", "", &projects), given.clone(), list, done.clone()]);
+            user(client).set_access(&org(), "p", grantee, None).unwrap();
+            let body = server.join().unwrap().remove(3).1;
+            assert_eq!(body[removed], json!([{ "grantedId": expected.0, "expectedName": expected.1 }]));
+            assert!(!body["userGrantedPolicyRequests"].to_string().contains("expectedName"));
+            assert!(!body["groupGrantedPolicyRequests"].to_string().contains("expectedName"));
+        }
+
+        // Renamed, and another one has the name now
+        let renamed = json!({ "data": [{ "id": "1", "name": "Contractors" }, { "id": "2", "name": "Ops" }] });
+        let (client, server) = answers(vec![
+            http("200 OK", "", &projects),
+            given.clone(),
+            groups,
+            conflict,
+            given,
+            http("200 OK", "", &renamed),
+        ]);
+        let error = user(client).set_access(&org(), "p", Grantee::Group("Ops"), None).unwrap_err().to_string();
+        assert!(error.starts_with("The members or groups changed"), "{error}");
+        assert_eq!(server.join().unwrap().len(), 6);
+    }
+
+    #[test]
+    fn a_member_or_group_which_is_not_there_or_not_alone_is_an_error() {
+        let groups = json!({ "data": [{ "id": "1", "name": "Ops" }, { "id": "2", "name": "Ops" }] });
+        for (name, wanted) in [("Ops", "More than one group"), ("ops", "There is no group ops")] {
+            let (client, _server) = ok(std::slice::from_ref(&groups));
+            let error = user(client).grantee_entry(&org(), Grantee::Group(name)).unwrap_err().to_string();
+            assert!(error.starts_with(wanted), "{error}");
+        }
+        let (client, _server) = ok(&[json!({ "data": [] })]);
+        let error = user(client).grantee_entry(&org(), Grantee::Member("a@example.com")).unwrap_err().to_string();
+        assert!(error.starts_with("There is no member a@example.com"), "{error}");
+        // Emails are compared without case, so these two are one too many
+        let members =
+            json!({ "data": [{ "id": "1", "email": "Ben@example.com" }, { "id": "2", "email": "ben@example.com" }] });
+        let (client, _server) = ok(&[members]);
+        let error = user(client).grantee_entry(&org(), Grantee::Member("ben@example.com")).unwrap_err().to_string();
+        assert!(error.starts_with("More than one member"), "{error}");
+    }
+
+    #[test]
+    fn a_name_which_is_another_one_after_a_conflict_gets_nothing() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let access = http("200 OK", "", &entries(&[], &[], "v1"));
+        let conflict = http("409 Conflict", "", &json!({ "message": "changed" }));
+        // Renamed, with or without a new group which has the name now
+        for (after, cause) in [
+            (json!({ "data": [{ "id": "1", "name": "Contractors" }] }), "There is no group Ops"),
+            (json!({ "data": [{ "id": "1", "name": "Contractors" }, { "id": "2", "name": "Ops" }] }), ""),
+        ] {
+            let (client, server) = answers(vec![
+                http("200 OK", "", &projects),
+                access.clone(),
+                http("200 OK", "", &json!({ "data": [{ "id": "1", "name": "Ops" }] })),
+                conflict.clone(),
+                access.clone(),
+                http("200 OK", "", &after),
+            ]);
+            let error = user(client).set_access(&org(), "p", Grantee::Group("Ops"), Some(true)).unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.starts_with("The members or groups changed") && error.contains(cause), "{error}");
+            // No second change was sent
+            assert_eq!(server.join().unwrap().len(), 6);
+        }
+    }
+
+    #[test]
+    fn an_entry_without_a_name_is_read_again_and_never_listed_by_its_id() {
+        let projects = json!({ "data": [{ "id": "p" }] });
+        let both = entries(&[("m1", false), ("gone", true)], &[], "v1");
+        let members = json!({ "data": [{ "id": "m1", "email": "a@example.com" }] });
+        let (client, _server) = ok(&[
+            projects.clone(),
+            both.clone(),
+            members.clone(),
+            entries(&[("m1", false)], &[], "v2"),
+            members.clone(),
+        ]);
+        let listed = user(client).list_access(&org(), "p").unwrap();
+        assert_eq!(listed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a@example.com"]);
+
+        let (client, _server) = ok(&[projects, both.clone(), members.clone(), both, members]);
+        let error = user(client).list_access(&org(), "p").unwrap_err().to_string();
+        assert!(error.starts_with("The members or groups changed"), "{error}");
+    }
+
+    #[test]
+    fn access_is_listed_with_members_first_and_each_part_by_name() {
+        let (client, _server) = ok(&[
+            json!({ "data": [{ "id": "p" }] }),
+            entries(&[("m1", false), ("m2", true)], &[("g", true)], "v1"),
+            json!({ "data": [{ "id": "m1", "email": "z@example.com" }, { "id": "m2", "email": "b@example.com" }] }),
+            json!({ "data": [{ "id": "g", "name": "Admins" }] }),
+        ]);
+        let listed = user(client).list_access(&org(), "p").unwrap();
+        let listed: Vec<_> = listed.iter().map(|e| (e.kind, e.name.as_str(), e.write)).collect();
+        assert_eq!(
+            listed,
+            [("member", "b@example.com", true), ("member", "z@example.com", false), ("group", "Admins", true)]
+        );
     }
 
     #[test]

@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const { IMAGE: image, PORT: port = "8395" } = process.env;
+// For an image: a database of its own instead of the one in the data folder, and the network in which it is
+const { DATABASE_URL: database, DOCKER_NETWORK: network } = process.env;
 for (const name of ["PLAYWRIGHT_CORE", "VWSM", ...(image ? [] : ["VAULTWARDEN", "WEB_VAULT_FOLDER"])]) {
   if (!process.env[name]) throw new Error(`Set ${name}, see README.md`);
 }
@@ -26,8 +28,11 @@ execFileSync("openssl", [
 
 const settings = {
   DATA_FOLDER: data, DOMAIN: server, ROCKET_PORT: port, ROCKET_TLS: `{certs="${cert}",key="${key}"}`, WEB_VAULT_ENABLED: "true",
-  SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true", PUSH_ENABLED: "false",
+  SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: process.env.ORG_GROUPS_ENABLED ?? "true", PUSH_ENABLED: "false",
+  // For a member who may read the event logs and is no Admin
+  EXPERIMENTAL_CUSTOM_ROLES: "true",
   DISABLE_ICON_DOWNLOAD: "true", ICON_SERVICE: "internal", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
+  SM_LOGIN_RATELIMIT_MAX_BURST: "1000", SM_LOGIN_RATELIMIT_SECONDS: "1",
   UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
 };
 const stdio = ["ignore", "pipe", "pipe"];
@@ -37,7 +42,8 @@ const vaultwarden = image
       "run", "--rm", "--platform", process.env.PLATFORM ?? "linux/amd64", "--user", `${process.getuid()}:${process.getgid()}`,
       // With the same paths as here
       "-v", `${folder}:${folder}`, "-p", `127.0.0.1:${port}:${port}`,
-      ...Object.entries(settings).flatMap(([name, value]) => ["-e", `${name}=${value}`]), image,
+      ...(network ? ["--network", network] : []),
+      ...Object.entries({ ...settings, ...(database && { DATABASE_URL: database }) }).flatMap(([name, value]) => ["-e", `${name}=${value}`]), image,
     ], { stdio })
   : spawn(process.env.VAULTWARDEN, {
       cwd: home,
@@ -55,7 +61,8 @@ console.log(`Vaultwarden ${vaultwarden.pid} on ${server}, log in ${logFile}`);
 let failed = true;
 try {
   for (let i = 0; !readFileSync(logFile, { encoding: "utf8", flag: "a+" }).includes("Rocket has launched"); i++) {
-    if (i > 100 || vaultwarden.exitCode !== null) throw new Error("Vaultwarden didn't start");
+    // An image can be for another processor, and makes the tables of a database server first
+    if (i > (image ? 900 : 100) || vaultwarden.exitCode !== null) throw new Error("Vaultwarden didn't start");
     await sleep(100);
   }
   const args = process.argv.slice(2);

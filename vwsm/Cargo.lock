@@ -3148,11 +3148,13 @@ dependencies = [
  "icu_properties",
  "libc",
  "rpassword",
+ "rustls",
  "serde_json",
  "sha1",
  "ureq",
  "url",
  "uuid",
+ "webpki-root-certs",
  "zeroize",
 ]
 

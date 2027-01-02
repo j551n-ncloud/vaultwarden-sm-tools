@@ -27,6 +27,23 @@ export async function newPage(options = {}) {
   await context.addInitScript(() => {
     document.addEventListener("securitypolicyviolation", (event) => window.reportViolation(`${event.effectiveDirective} ${event.blockedURI}`));
   });
+  // The connections to the server which are up: the server has answered, so it sends this window what changes
+  page.hubs = new Set();
+  page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/notifications/hub")) return;
+    socket.on("framereceived", () => page.hubs.add(socket));
+    socket.on("close", () => page.hubs.delete(socket));
+  });
+  // For `settled`
+  page.waiting = new Set();
+  page.lastTraffic = Date.now();
+  const traffic = (add) => (request) => {
+    page.waiting[add ? "add" : "delete"](request);
+    page.lastTraffic = Date.now();
+  };
+  page.on("request", traffic(true));
+  page.on("requestfinished", traffic(false));
+  page.on("requestfailed", traffic(false));
   page.on("pageerror", (error) => page.problems.push(`error: ${error.message}`));
   page.on("console", (message) => {
     // The failed requests are listed below, with their method
@@ -76,6 +93,15 @@ export function vaultTests(account) {
     });
 }
 
+/** Waits until the window hears from the server about changes, and with that syncs after them. */
+export async function connected(page) {
+  const end = Date.now() + 20_000;
+  while (page.hubs.size === 0) {
+    assert.ok(Date.now() < end, "The page did not connect to the notifications of the server");
+    await sleep(50);
+  }
+}
+
 /** Waits until it is as expected. */
 export async function eventually(get, expected) {
   const end = Date.now() + 7_000;
@@ -86,6 +112,18 @@ export async function eventually(get, expected) {
       if (Date.now() > end) throw error;
       await sleep(50);
     }
+  }
+}
+
+/**
+ * For checks that something is not asked: waits until every request of the window is answered and none was sent for a
+ * while, so that what follows an answer has had its turn. A timer of the page which is longer than that is not seen.
+ */
+export async function settled(page, quiet = 3_000) {
+  const end = Date.now() + 30_000;
+  while (page.waiting.size > 0 || Date.now() - page.lastTraffic < quiet) {
+    assert.ok(Date.now() < end, `The window does not come to rest: ${[...page.waiting].map((request) => withoutIds(request.url())).join()}`);
+    await sleep(50);
   }
 }
 
@@ -135,6 +173,13 @@ export async function choose(page, combobox, option) {
   await combobox.click();
   await page.getByRole("option", { name: option, exact: true }).click();
 }
+
+/** The select of the project dialog which puts a project inside another. */
+export const nestSelect = (opened) => field(opened, "Nest project under");
+
+/** What that select shows as picked. */
+export const nestedUnder = async (opened) =>
+  (await opened.locator("bit-form-field").filter({ hasText: "Nest project under" }).locator(".ng-value").innerText()).replaceAll(/[\s\ue000-\uf8ff]+$|^[\s\ue000-\uf8ff]+/g, "");
 
 /** Ticks values in the picker, which shows checkboxes for a new secret. */
 export async function tick(picker, ...labels) {

@@ -9,12 +9,15 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, TimeDelta, Utc};
-use clap::{Args, Parser, Subcommand};
+use clap::{
+    Args, Parser, Subcommand,
+    error::{ContextKind, ContextValue, ErrorKind},
+};
 use serde_json::Value;
 use uuid::Uuid;
 use vwsm::{
     api::{
-        MAX_EVENTS, MachineSession, Org, SecretList, TakenOver, UserSession, Vault, create_connected_secret,
+        Grantee, MAX_EVENTS, MachineSession, Org, SecretList, TakenOver, UserSession, Vault, create_connected_secret,
         create_secret, delete_secret, edit_secret, format_expiry, get_value, list_projects, list_secrets,
         list_versions, restore_version,
     },
@@ -30,7 +33,7 @@ use vwsm::{
 #[command(version)]
 struct Cli {
     /// Address of the server
-    #[arg(long, env = "VWSM_SERVER")]
+    #[arg(long, env = "VWSM_SERVER", hide_env_values = true)]
     server: String,
     #[command(subcommand)]
     command: Command,
@@ -45,8 +48,8 @@ enum Command {
     Projects,
     /// Run a command with secrets as environment variables, so that nothing has to print them
     ///
-    /// The command and everything it starts can read them. This isn't a sandbox: a program of the same user can also
-    /// read the environment of vwsm itself, with the access token in it.
+    /// The command and everything it starts can read them. This isn't a sandbox: a program of the same user can read
+    /// them and the environment of other programs of that user, which may have the access token.
     Run {
         /// Name of a secret to pass on, as a variable with that name. Can be used more than once
         #[arg(long = "env", value_name = "NAME", required_unless_present = "all")]
@@ -62,7 +65,7 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
-    /// Manage projects, machine accounts and tokens, with the master password
+    /// Manage projects, access, machine accounts and tokens, with the master password
     Admin(AdminArgs),
 }
 
@@ -108,11 +111,14 @@ enum SecretCommand {
         /// Keep a line break at the end of the value from stdin
         #[arg(long, requires = "value")]
         exact: bool,
+        /// Let the new value from stdin or the prompt be empty
+        #[arg(long, requires = "value")]
+        allow_empty: bool,
         /// Only if nobody changed the secret since this date, which `list` shows
         #[arg(long, value_name = "DATE")]
         if_revision: Option<DateTime<Utc>>,
     },
-    /// List the old values the server kept: id, date and editor, but not the values
+    /// List the old values the server kept: id and date, but not the values. The server names no editor to a machine
     Versions {
         id: Uuid,
     },
@@ -121,7 +127,8 @@ enum SecretCommand {
         id: Uuid,
         version: Uuid,
     },
-    /// Move a secret to the trash. Only an Owner or Admin can restore it
+    /// Move a secret to the trash. An Owner or Admin can restore it, and a member with write access to its project if it
+    /// is not connected
     Delete {
         id: Uuid,
     },
@@ -129,9 +136,9 @@ enum SecretCommand {
 
 #[derive(Args)]
 struct AdminArgs {
-    /// Email address of an Owner or Admin. The password comes from VWSM_PASSWORD or a prompt, and the code of a
+    /// Your email address. Most commands need an Owner or Admin. The password comes from VWSM_PASSWORD or a prompt, and the code of a
     /// two-factor login from VWSM_TOTP or a prompt
-    #[arg(long, env = "VWSM_EMAIL")]
+    #[arg(long, env = "VWSM_EMAIL", hide_env_values = true)]
     email: String,
     #[command(subcommand)]
     command: AdminCommand,
@@ -141,6 +148,15 @@ struct AdminArgs {
 enum AdminCommand {
     /// List your organizations
     Orgs,
+    /// Switch the Secrets Manager of an organization on, which only an Owner can. A new organization is off
+    Enable {
+        org: Uuid,
+    },
+    /// Switch the Secrets Manager of an organization off, which only an Owner can. Its machine accounts can't read
+    /// any more. Nothing is deleted
+    Disable {
+        org: Uuid,
+    },
     /// Create a project and print its id
     CreateProject {
         org: Uuid,
@@ -158,6 +174,31 @@ enum AdminCommand {
     },
     /// Delete a project. Its secrets stay, but no machine account reaches them any more
     DeleteProject {
+        project: Uuid,
+    },
+    /// Give a member or a group access to a project, or change it. Read only without --write
+    GiveAccess {
+        org: Uuid,
+        project: Uuid,
+        #[command(flatten)]
+        who: Who,
+        /// Allow writing too
+        #[arg(long)]
+        write: bool,
+    },
+    /// Take the access of a member or a group to a project away
+    RemoveAccess {
+        org: Uuid,
+        project: Uuid,
+        #[command(flatten)]
+        who: Who,
+    },
+    /// List the members and groups with access to a project
+    ///
+    /// A name which looks like another one is printed with codes, like \u{200b}. Give --member or --group the name as
+    /// it is printed.
+    ListAccess {
+        org: Uuid,
         project: Uuid,
     },
     /// Create a secret, with the value from stdin or a prompt, and print its id
@@ -259,6 +300,27 @@ enum AdminCommand {
     },
 }
 
+/// Exactly one of the two.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct Who {
+    /// Email address of a member of the organization, as written or as list-access prints it
+    #[arg(long, value_name = "EMAIL")]
+    member: Option<String>,
+    /// Exact name of a group of the organization, or as list-access prints it
+    #[arg(long, value_name = "NAME")]
+    group: Option<String>,
+}
+
+impl Who {
+    fn grantee(&self) -> Grantee<'_> {
+        match (&self.member, &self.group) {
+            (Some(email), _) => Grantee::Member(email),
+            (None, group) => Grantee::Group(group.as_deref().expect("clap asks for one of the two")),
+        }
+    }
+}
+
 /// Every line with something from the server goes through this one or [`warn`], which clean all of it: an id, a date or
 /// an error of the server could otherwise fake or hide output.
 #[allow(clippy::print_stdout)]
@@ -271,15 +333,91 @@ fn warn(line: &str) {
     eprintln!("{}", printable(line));
 }
 
-/// Only for values, which have to stay exactly as they are.
+/// Only for values, which have to stay exactly as they are, except on a terminal.
 #[allow(clippy::print_stdout)]
 fn print_value(value: &str) {
-    println!("{value}");
+    let shown = std::io::stdout().is_terminal().then(|| for_terminal(value)).flatten();
+    match shown {
+        Some(shown) => {
+            println!("{shown}");
+            warn("Warning: the value has control characters, which are shown as codes. A pipe gets the exact value.");
+        }
+        None => println!("{value}"),
+    }
+}
+
+/// The value with the characters which steer a terminal as codes, like `\u001b`, which JSON reads too. `None` if there
+/// are none. Line breaks and tabs stay.
+fn for_terminal(value: &str) -> Option<String> {
+    let mut shown = String::with_capacity(value.len());
+    let mut changed = false;
+    let mut chars = value.chars().peekable();
+    while let Some(c) = chars.next() {
+        let harmless = !c.is_control() || matches!(c, '\n' | '\t') || c == '\r' && chars.peek() == Some(&'\n');
+        if harmless {
+            shown.push(c);
+        } else {
+            changed = true;
+            shown += &format!("\\u{:04x}", u32::from(c));
+        }
+    }
+    changed.then_some(shown)
+}
+
+/// What is wrong with the arguments, without anything which was typed: a token or a value typed in the wrong place would
+/// end up in the log of a job. clap's own messages repeat it.
+fn usage_error(error: &clap::Error) -> Vec<String> {
+    let context = |kind| match error.get(kind) {
+        Some(ContextValue::String(text)) => Some(text.clone()),
+        Some(ContextValue::Strings(texts)) => Some(texts.join(", ")),
+        Some(ContextValue::StyledStr(text)) => Some(text.to_string()),
+        _ => None,
+    };
+    // Only for the kinds where these are names from the definition above, not what was typed
+    let argument = || context(ContextKind::InvalidArg).unwrap_or_else(|| "an argument".to_owned());
+    let message = match error.kind() {
+        ErrorKind::UnknownArgument => "Unexpected argument".to_owned(),
+        ErrorKind::InvalidSubcommand => "Unknown command".to_owned(),
+        ErrorKind::MissingSubcommand => "A command is missing".to_owned(),
+        ErrorKind::MissingRequiredArgument => format!("Missing: {}", argument()),
+        ErrorKind::ArgumentConflict => match context(ContextKind::PriorArg) {
+            Some(other) => format!("{} cannot be used with {other}", argument()),
+            None => "Arguments which cannot be used together".to_owned(),
+        },
+        ErrorKind::InvalidValue | ErrorKind::ValueValidation | ErrorKind::NoEquals | ErrorKind::TooManyValues => {
+            let possible = context(ContextKind::ValidValue).filter(|values| !values.is_empty());
+            let possible = possible.map(|values| format!(". Possible values: {values}")).unwrap_or_default();
+            format!("Invalid value for {}{possible}", argument())
+        }
+        _ => "Invalid arguments".to_owned(),
+    };
+    let mut lines = vec![format!("Error: {message}. What was typed is not repeated, it could be a secret.")];
+    lines.extend(context(ContextKind::Usage));
+    lines.push("For more information, try '--help'.".to_owned());
+    lines
 }
 
 fn main() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        // The help and the version, which have nothing of what was typed
+        Err(error)
+            if matches!(
+                error.kind(),
+                ErrorKind::DisplayHelp
+                    | ErrorKind::DisplayVersion
+                    | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+            ) =>
+        {
+            error.exit()
+        }
+        Err(error) => {
+            usage_error(&error).iter().for_each(|line| warn(line));
+            return ExitCode::from(2);
+        }
+    };
     // In one line, since the server writes parts of it
-    command(Cli::parse()).unwrap_or_else(|error| {
+    command(cli).unwrap_or_else(|error| {
         warn(&format!("Error: {error:#}"));
         ExitCode::FAILURE
     })
@@ -372,11 +510,19 @@ fn secret(session: &MachineSession, command: SecretCommand) -> Result<()> {
             value,
             generate,
             exact,
+            allow_empty,
             if_revision,
         } => {
             let value = match (value, generate) {
                 (_, true) => Some(random_value()),
-                (true, _) => Some(read_value(exact)?),
+                (true, _) => {
+                    let value = read_value(exact)?;
+                    // A command which failed at the start of a pipe gives nothing, which must not replace a value
+                    if value.is_empty() && !allow_empty {
+                        bail!("The new value is empty, so nothing was changed. To empty the secret, add --allow-empty")
+                    }
+                    Some(value)
+                }
                 _ => None,
             };
             if name.is_none() && value.is_none() {
@@ -419,6 +565,8 @@ fn print_vault(vault: &Vault) {
         Vault::NotConnected => {}
         Vault::Changed => warn("The vault entry was changed too."),
         Vault::NotChanged => warn("The vault entry was not changed. Open the web vault to choose."),
+        Vault::SameValue => warn("The value is the same as before, so the vault entry was not written."),
+        Vault::NothingToRestore => warn("The secret has the value of this version already. Nothing was restored."),
     }
 }
 
@@ -468,7 +616,20 @@ fn run(
         let id: Uuid = secret.id.parse()?;
         child.env(&secret.name, value_of(session, &id)?);
     }
-    let status = child.status().with_context(|| format!("Can't run {}", command[0]))?;
+    start(child).with_context(|| format!("Can't run {}", command[0]))
+}
+
+/// The command takes the place of vwsm, so that nothing with the access token and the organization key stays around, and
+/// a signal to the job reaches the command itself.
+#[cfg(unix)]
+fn start(mut child: std::process::Command) -> std::io::Result<ExitCode> {
+    // Only returns if the command can't be started
+    Err(std::os::unix::process::CommandExt::exec(&mut child))
+}
+
+#[cfg(not(unix))]
+fn start(mut child: std::process::Command) -> std::io::Result<ExitCode> {
+    let status = child.status()?;
     Ok(status.code().and_then(|code| u8::try_from(code).ok()).map_or(ExitCode::FAILURE, ExitCode::from))
 }
 
@@ -489,6 +650,12 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
                 out(&format!("{}  {}", org.id, org.name));
             }
         }
+        AdminCommand::Enable {
+            org,
+        } => session.switch_secrets_manager(session.org(&org.to_string())?, true)?,
+        AdminCommand::Disable {
+            org,
+        } => session.switch_secrets_manager(session.org(&org.to_string())?, false)?,
         AdminCommand::CreateProject {
             org,
             name,
@@ -522,6 +689,36 @@ fn admin(server: &str, args: &AdminArgs) -> Result<()> {
         AdminCommand::DeleteProject {
             project,
         } => session.delete_project(&project.to_string())?,
+        AdminCommand::GiveAccess {
+            org,
+            project,
+            who,
+            write,
+        } => {
+            let org = session.org(&org.to_string())?;
+            session.set_access(org, &project.to_string(), who.grantee(), Some(*write))?;
+        }
+        AdminCommand::RemoveAccess {
+            org,
+            project,
+            who,
+        } => {
+            let org = session.org(&org.to_string())?;
+            session.set_access(org, &project.to_string(), who.grantee(), None)?;
+        }
+        AdminCommand::ListAccess {
+            org,
+            project,
+        } => {
+            for entry in session.list_access(session.org(&org.to_string())?, &project.to_string())? {
+                let level = if entry.write {
+                    "write"
+                } else {
+                    "read"
+                };
+                out(&format!("{}  {}  {level}", entry.kind, entry.printed));
+            }
+        }
         AdminCommand::CreateSecret {
             org,
             project,
@@ -985,6 +1182,33 @@ mod tests {
         );
         let unchecked = missing_access("P/a", &taken(&[], &[], &["c"])).unwrap();
         assert!(!unchecked.contains("Add it to"), "{unchecked}");
+    }
+
+    #[test]
+    fn access_is_for_exactly_one_member_or_group() {
+        let (org, project) = (Uuid::nil().to_string(), Uuid::nil().to_string());
+        let parse = |command: &str, who: &[&str]| {
+            let start = ["vwsm", "--server", "x", "admin", "--email", "a@b", command, &org, &project];
+            Cli::try_parse_from(start.into_iter().chain(who.iter().copied()))
+        };
+        for command in ["give-access", "remove-access"] {
+            assert!(parse(command, &["--member", "c@d"]).is_ok());
+            assert!(parse(command, &["--group", "Ops"]).is_ok());
+            for who in [&[][..], &["--member", "c@d", "--group", "Ops"]] {
+                assert_eq!(parse(command, who).err().unwrap().exit_code(), 2);
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_gets_no_characters_which_steer_it() {
+        for value in ["", "plain ü", "-----BEGIN\nabc\r\ndef\ttab\n"] {
+            assert_eq!(for_terminal(value), None, "{value:?}");
+        }
+        assert_eq!(
+            for_terminal("a\u{1b}]52;c;eA==\u{7}\u{9b}\u{7f}\rb\n").unwrap(),
+            "a\\u001b]52;c;eA==\\u0007\\u009b\\u007f\\u000db\n"
+        );
     }
 
     #[test]

@@ -47,7 +47,9 @@ All files are in the folder `release`.
 | `check.sh` | Runs all tests |
 | `build.sh` | Builds our image |
 | `image-repo.sh` | Makes a folder with the server, the built web vault and one `Dockerfile`, for a pipeline that builds the image |
+| `image-refs` | Names the commits that a tag `image-*` builds on [GitHub](#build-the-image-on-github) |
 | `there-and-back.mjs` | Tests the change from the official image to our image, and back |
+| `from-production.mjs` | Tests an update: data of the image in production, then our new image on it |
 | `databases.mjs` | Tests our image with MySQL, MariaDB and PostgreSQL |
 | `compose.example.yml` | Shows the settings for Docker Compose |
 | `update.sh` | Moves our commits to a new official version |
@@ -70,7 +72,9 @@ All files are in the folder `release`.
 The script writes one line for each test. The last line must be `All checks passed`.
 If a test fails, the line shows the file with the details.
 
-To run only some of the tests, add their names: `server`, `vwsm`, `ansible`, `web` or `browser`.
+To run only some of the tests, add their names: `server`, `vwsm`, `ansible`, `web`, `browser` or `databases`.
+The part `databases` runs only if you add its name.
+It needs the variables of [Test our image](#test-our-image).
 
 ## Build our image
 
@@ -112,7 +116,10 @@ The script removes all other files with the name `Dockerfile` from the folder. S
    ```
 
 3. Run `node --test release/there-and-back.mjs`.
-4. If you use MySQL, MariaDB or PostgreSQL, get the database images:
+   If a step fails, read the message. It shows the unexpected lines and the path of the server log.
+4. To test an update, set the name of the image that your server uses now: `export PRODUCTION=<image>`.
+5. Run `node --test release/from-production.mjs`. Set `PORT` if the port 8389 is in use.
+6. Get the database images:
 
    ```sh
    docker pull mysql:8.4
@@ -120,9 +127,74 @@ The script removes all other files with the name `Dockerfile` from the folder. S
    docker pull postgres:17
    ```
 
-5. Run `node --test release/databases.mjs`. This test uses the ports 8361 to 8363 of your computer.
+7. Set `PLAYWRIGHT_CORE`. The [guide of the browser tests](../web-vault-tests/README.md) tells you how.
+8. Run `node --test release/databases.mjs`, or run `release/check.sh databases`.
+
+`databases.mjs` tests our image with MySQL 8.4, MariaDB 11.8 and PostgreSQL 17. It needs `IMAGE`, `OFFICIAL`, `VWSM`,
+`PLAYWRIGHT_CORE` and Rust. It uses the ports 8361 to 8364 of your computer. On each database, it does these tests:
+
+- It changes from the official image to our image and back, without and with data of the Secrets Manager.
+- It examines the row of the switch of an organization.
+- It locks this row and makes sure that a write gets the status 503.
+- It runs the end-to-end tests of `vwsm`.
+- It runs the browser tests, one database after the other. This takes a long time.
+- With MySQL and MariaDB, it changes the default collation of the database before our image starts.
+
+For a quick run, set `PARTS=api`. The browser tests then run only the files that do not use a page.
+To test only some databases, set `DATABASES`, for example `DATABASES=postgres` or `DATABASES=mysql,mariadb`.
 
 These tests make their own data. They do not use the data of your server.
+
+## Build the image on GitHub
+
+The workflow [`image.yml`](../.github/workflows/image.yml) builds our image on GitHub.
+One person makes this image. It is not an image of the Vaultwarden project or of Bitwarden.
+
+WARNING: This is a hobby project. No independent expert has examined the code or the image.
+
+WARNING: A database that used this image needs documented steps before you use the official image again.
+Read [Go back to the official image](#go-back-to-the-official-image).
+
+The maintainer does not run this image. The installation of the maintainer uses an image that a private pipeline builds.
+
+The workflow does these steps:
+
+1. It finds the full commit ids of the server and the web vault. All later steps use these ids.
+2. It builds the web vault and makes the folder with `image-repo.sh`.
+3. It builds the image for `linux/amd64` and `linux/arm64`.
+4. It runs `there-and-back.mjs` with the `amd64` image and the official image of the same version.
+5. If the test passes, it pushes the image to `ghcr.io/j551n-ncloud/vaultwarden-sm`.
+6. It records the build provenance, which shows the workflow run that built the image.
+
+If the test fails, the workflow publishes nothing. The test does not run with the `arm64` image.
+
+The tag of the image has this form: `1.38.0-1a2b3c4d-5e6f7a8b`.
+It contains the official version and the commits of the server and the web vault.
+The workflow never makes a tag such as `latest`. It does not replace a tag that exists.
+
+Both commits must be on GitHub before you start the workflow.
+
+To start the workflow by hand:
+
+1. Open the repository `vaultwarden-sm-tools` on GitHub.
+2. Open **Actions** > **image** > **Run workflow**.
+3. Enter a branch, tag or commit of `vaultwarden-sm` and of `vaultwarden-web`.
+4. Start the run. The summary of the run shows the digest of the image.
+
+To start the workflow with a tag:
+
+1. Write the two full commit ids into `release/image-refs`. Use only commits that you reviewed.
+2. Commit this file.
+3. Create a tag with a name that starts with `image-`, for example `image-1`.
+4. Push the commit and the tag to GitHub.
+
+GitHub keeps a new package private. To let other persons download it, change its visibility in the package settings.
+
+To examine the origin of an image, run this command with its digest:
+
+```sh
+gh attestation verify oci://ghcr.io/j551n-ncloud/vaultwarden-sm@sha256:<digest> --repo j551n-ncloud/vaultwarden-sm-tools
+```
 
 ## Install our image
 
@@ -135,6 +207,10 @@ CAUTION: The first start of our image changes the database. Make a backup before
    ```
 
 2. Stop Vaultwarden on the server: `docker compose stop`.
+
+   CAUTION: With MySQL, MariaDB or PostgreSQL, the data folder does not contain the database.
+   Also make a backup of the database with its own tools, for example `mysqldump`, `mariadb-dump` or `pg_dump`.
+
 3. Copy the data folder. The name of the copy contains the date and the time:
 
    ```sh
@@ -147,16 +223,24 @@ CAUTION: The first start of our image changes the database. Make a backup before
 7. Start Vaultwarden: `docker compose up -d`.
 8. Read the log: `docker compose logs`. It must not contain `ERROR` or `panicked`.
 9. Log in to the web vault and open one of your entries.
-10. Create a secret and open it. Make sure that the event log shows this.
-11. Keep the copy of the data folder until you are sure that you do not go back.
+10. To use the Secrets Manager for the first time, open **Secrets Manager** as an Owner and switch it on.
+11. Create a secret and open it. Make sure that the event log shows this.
+12. Keep the copy of the data folder until you are sure that you do not go back.
+
+The released image of this fork does not know the switch of an organization, or access for members and groups.
+While it runs, an organization that was switched off behaves as switched on again.
+It also does not store who made a connection to a personal entry, and our new image repairs this when it starts.
+
+The Secrets Manager is off until an Owner switches it on for an organization.
+An update switches it on for each organization that already has a project, a secret or a machine account.
 
 If the data folder contains the file `config.json`, a person saved settings on the admin page.
 These settings replace the settings in the Compose file. Change them on the admin page.
 
-The Secrets Manager operates only with SQLite. With MySQL or PostgreSQL, it is off.
-The test `databases.mjs` checks the password vault of our image with MySQL 8.4, MariaDB 11.8 and PostgreSQL 17.
-It also checks the change from the official image to our image, and back.
-No test used a browser or a large quantity of data with these databases.
+The Secrets Manager operates with SQLite, MySQL, MariaDB and PostgreSQL.
+The test `databases.mjs` uses MySQL 8.4, MariaDB 11.8 and PostgreSQL 17.
+No test used other versions, a cluster, a read replica or a large quantity of data.
+With MySQL, do not set `binlog_format` to `STATEMENT`. The Secrets Manager then cannot save anything.
 
 CAUTION: With MySQL or PostgreSQL, two servers that start at the same time after an update can stop with an error.
 Start one server first. The official image has the same limit.
@@ -164,6 +248,9 @@ Start one server first. The official image has the same limit.
 WARNING: An access token of a machine account contains the key of the organization.
 Create a separate organization for machines and AI agents.
 Do not keep passwords of persons in this organization.
+
+WARNING: A member who had access to a project knows its values.
+When you remove a member or their access, change these values.
 
 WARNING: The tokens of a machine account still work after an Owner or Admin leaves or loses the role.
 A token belongs to the machine account, not to the person. The key of the organization does not change.
@@ -202,7 +289,7 @@ You can go back at any time. There are two ways.
 | | Way A: change only the image | Way B: restore the backup |
 |---|---|---|
 | Passwords and entries | You keep all changes | You lose all changes since the backup |
-| Secrets, projects and machine accounts | They stay in the database, but you cannot open them | You lose them |
+| Secrets, projects, machine accounts and access entries | They stay in the database, but you cannot open them | You lose them |
 | Programs that use `vwsm` | They get no secrets | They get no secrets |
 | If you use our image again later | The secrets are there again | You start again without secrets |
 
@@ -220,25 +307,76 @@ An old version does not know the new structure of the database.
 5. Start Vaultwarden: `docker compose up -d`.
 6. Log in to the web vault and open one of your entries.
 
-The official image ignores the tables of the Secrets Manager. You can remove them:
+The official image ignores the tables of the Secrets Manager. You can remove them.
+The steps depend on the database.
 
 CAUTION: These steps delete all secrets permanently.
 
+With SQLite:
+
 1. Stop Vaultwarden: `docker compose stop`.
 2. Copy the data folder: `cp -a data "data-$(date +%F-%H%M)"`.
-3. Copy the file `migrations/sqlite/2026-12-31-120000_add_secrets_manager/down.sql` of `vaultwarden-sm` to the server.
-4. Run this command on the server. If one part fails, the database does not change.
+3. Copy these files of `vaultwarden-sm` to the server, with these names:
+
+   | File in `migrations/sqlite` | Name on the server |
+   |---|---|
+   | `2027-01-01-120000_add_secrets_manager_person_access/down.sql` | `down-access.sql` |
+   | `2026-12-31-120000_add_secrets_manager/down.sql` | `down.sql` |
+
+4. Run this command on the server. It runs `down-access.sql` first.
+   The database does not change in these cases: a file is missing or empty, a statement fails, or a table of the Secrets Manager stays.
+   The database also does not change if a column of the Secrets Manager stays in the table `event`.
+   The last two cases show that a file is not the correct one. The message is then `CHECK constraint failed`.
 
    ```sh
-   (echo "BEGIN;"; cat down.sql; echo "DELETE FROM __diesel_schema_migrations WHERE version = '20261231120000'; COMMIT;") |
+   test -s down-access.sql && test -s down.sql && sql="$(cat down-access.sql down.sql)" &&
+     printf 'BEGIN;\n%s\n%s\n%s\n' "$sql" \
+       "CREATE TEMP TABLE left_over(n CHECK (n = 0)); INSERT INTO left_over SELECT count(*) FROM sqlite_master WHERE name LIKE 'sm!_%' ESCAPE '!'; INSERT INTO left_over SELECT count(*) FROM pragma_table_info('event') WHERE name IN ('secret_uuid', 'project_uuid', 'service_account_uuid');" \
+       "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000'); COMMIT;" |
      sqlite3 -bail data/db.sqlite3
    ```
 
+   The command needs `sqlite3` 3.35.0 or newer. With an older version, a statement fails and the database does not change.
+   If your database never ran an image with the migration `2027-01-01-120000`, the command fails at `down-access.sql`.
+   The database then does not change. In this case, use `down.sql` only:
+   remove `test -s down-access.sql &&` and `down-access.sql` from the command.
+
 5. Start Vaultwarden: `docker compose up -d`.
+
+With MySQL, MariaDB or PostgreSQL:
+
+CAUTION: The copy of the data folder does not contain the database. Make a backup of the database before you continue.
+
+1. Stop Vaultwarden: `docker compose stop`.
+2. Make a backup of the database with its own tools.
+3. Copy the two `down.sql` files to the computer that can reach the database, with the names from the table above.
+   Take them from `migrations/mysql` for MySQL and MariaDB, or from `migrations/postgresql` for PostgreSQL.
+4. Run the command for your database. Replace the words in angle brackets. It runs `down-access.sql` first.
+
+   PostgreSQL:
+
+   ```sh
+   test -s down-access.sql && test -s down.sql &&
+     { cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000');"; } |
+     psql -v ON_ERROR_STOP=1 --single-transaction -h <server> -U <user> <database>
+   ```
+
+   MySQL, or MariaDB with `mariadb` in place of `mysql`:
+
+   ```sh
+   test -s down-access.sql && test -s down.sql &&
+     { cat down-access.sql; echo; cat down.sql; echo; echo "DELETE FROM __diesel_schema_migrations WHERE version IN ('20270101120000', '20261231120000');"; } |
+     mysql -h <server> -u <user> -p <database>
+   ```
+
+5. If the command fails, restore the backup of the database. MySQL and MariaDB cannot undo the statements that ran.
+6. Start Vaultwarden: `docker compose up -d`.
 
 ### Way B: restore the backup
 
 CAUTION: You lose all passwords that a person saved after the backup. Export your vault before you do these steps.
+
+With MySQL, MariaDB or PostgreSQL, also restore the backup of the database with its own tools.
 
 1. Stop Vaultwarden: `docker compose stop`.
 2. Move the data folder: `mv data "data-$(date +%F-%H%M)"`.

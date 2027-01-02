@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { signUp } from "./helpers.mjs";
-import { button, choose, dialog, eventually, field, main, menu, names, open, save, vaultTests } from "./page.mjs";
+import { button, choose, dialog, eventually, field, main, menu, names, nestSelect, open, save, vaultTests } from "./page.mjs";
 
 const alice = await signUp("Alice", { orgs: ["Nested"] });
 const [org] = alice.orgs;
@@ -38,26 +38,36 @@ vaultTest("a project inside another takes over its machine accounts", {}, async 
   await open(page, org, "projects");
   await button(main(page), "New project").first().click();
   let opened = dialog(page, "New project");
-  await field(opened, "Project name").fill("Apps/web");
+  await field(opened, "Name").fill("Apps/web");
   await opened.getByText("Machine accounts which get access:").waitFor();
   await opened.getByRole("listitem").filter({ hasText: "ci" }).filter({ hasText: "Can read" }).waitFor();
   await save(opened);
   await eventually(() => access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/web": "read" });
 
+  // The same with the parent picked in the select
+  await button(main(page), "New project").first().click();
+  opened = dialog(page, "New project");
+  await choose(page, nestSelect(opened), "Apps");
+  await field(opened, "Name").fill("picked");
+  await opened.getByText("Machine accounts which get access:").waitFor();
+  await opened.getByRole("listitem").filter({ hasText: "ci" }).filter({ hasText: "Can read" }).waitFor();
+  await save(opened);
+  await eventually(() => access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/picked": "read", "Apps/web": "read" });
+
   // A new project outside gives nothing, and the dialog names nobody
   await button(main(page), "New project").first().click();
   opened = dialog(page, "New project");
-  await field(opened, "Project name").fill("Apps2/web");
+  await field(opened, "Name").fill("Apps2/web");
   assert.equal(await opened.getByText("Machine accounts which get access:").count(), 0);
   await save(opened);
   await eventually(async () => (await names(page)).includes("Apps2/web"), true);
-  assert.deepEqual(await access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/web": "read" });
+  assert.deepEqual(await access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/picked": "read", "Apps/web": "read" });
 
   // A rename into Apps asks, and a no gives nothing
   const renameInto = async (answer) => {
     await menu(page, main(page), "Other", "Edit project");
     const edited = dialog(page, "Edit project");
-    await field(edited, "Project name").fill("Apps/other");
+    await field(edited, "Name").fill("Apps/other");
     await button(edited, "Save").click();
     const question = dialog(page, "Give access too?");
     await question.getByText("ci").waitFor();
@@ -65,14 +75,17 @@ vaultTest("a project inside another takes over its machine accounts", {}, async 
   };
   await renameInto("Cancel");
   await eventually(async () => (await names(page)).includes("Apps/other"), true);
-  assert.deepEqual(await access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/web": "read" });
+  assert.deepEqual(await access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/picked": "read", "Apps/web": "read" });
 
   // Back out, in again, and this time yes
   await menu(page, main(page), "Apps/other", "Edit project");
   opened = dialog(page, "Edit project");
-  await field(opened, "Project name").fill("Other");
+  // The dialog split the name, so the parent has to be taken out in the select
+  await eventually(() => field(opened, "Name").inputValue(), "other");
+  await choose(page, nestSelect(opened), "No project");
+  await field(opened, "Name").fill("Other");
   await save(opened);
   await eventually(async () => (await names(page)).includes("Other"), true);
   await renameInto("Give access");
-  await eventually(() => access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/other": "read", "Apps/web": "read" });
+  await eventually(() => access("ci"), { Apps: "read", "Apps/grafana": "read", "Apps/other": "read", "Apps/picked": "read", "Apps/web": "read" });
 });

@@ -110,8 +110,8 @@ vaultTest("a new and a renamed project", {}, async (page) => {
   await open(page, projects, "projects");
   await button(main(page), "New project").first().click();
   let opened = dialog(page, "New project");
-  await field(opened, "Project name").fill("web");
-  let held = await failThenSave(page, { opened, method: "POST", path: /\/projects$/, typed: ["Project name"], logged: "POST /api/organizations/<id>/projects" });
+  await field(opened, "Name").fill("web");
+  let held = await failThenSave(page, { opened, method: "POST", path: /\/projects$/, typed: ["Name"], logged: "POST /api/organizations/<id>/projects" });
   await opened.waitFor({ state: "detached" });
   await eventually(() => names(page), ["web"]);
   assert.equal(held.sent.length, 1);
@@ -120,8 +120,8 @@ vaultTest("a new and a renamed project", {}, async (page) => {
 
   await menu(page, main(page), "web", "Edit project");
   opened = dialog(page, "Edit project");
-  await field(opened, "Project name").fill("shop");
-  held = await failThenSave(page, { opened, method: "PUT", path: /\/projects\/[^/]+$/, typed: ["Project name"], logged: "PUT /api/projects/<id>" });
+  await field(opened, "Name").fill("shop");
+  held = await failThenSave(page, { opened, method: "PUT", path: /\/projects\/[^/]+$/, typed: ["Name"], logged: "PUT /api/projects/<id>" });
   await opened.waitFor({ state: "detached" });
   await eventually(() => names(page), ["shop"]);
   assert.equal(held.sent.length, 1);

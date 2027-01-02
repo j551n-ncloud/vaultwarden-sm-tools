@@ -107,6 +107,18 @@ const shrunk = (badge) => badge.evaluate((element) => {
   return full - before;
 });
 
+/** Where the parts are once the page stopped moving: after a change of the width it is drawn again step by step. */
+async function settled(page, parts) {
+  let last;
+  for (let i = 0; i < 50; i++) {
+    const boxes = await Promise.all(parts.map((part) => part.boundingBox()));
+    if (JSON.stringify(boxes) === last) return boxes;
+    last = JSON.stringify(boxes);
+    await page.waitForTimeout(200);
+  }
+  throw new Error(`The layout never stopped moving: ${last}`);
+}
+
 worldTest("a row stays as high with a very long name, and the date stays whole", async ({ page, openVault, org, project, token, connected }) => {
   const name = "A_VERY_LONG_NAME_OF_A_CERTIFICATE_".repeat(8);
   const { entry, id } = await connected(name, { notes: "first" }, "notes");
@@ -121,13 +133,11 @@ worldTest("a row stays as high with a very long name, and the date stays whole",
     await page.setViewportSize({ width, height: 800 });
     const found = row(main(page), name);
     await found.getByText("Outdated").waitFor();
-    assert.equal(Math.round((await found.boundingBox()).height), 50, `${width} px`);
+    const parts = [found.getByRole("button", { name }), found.getByText("Outdated"), found.locator("[bitbadge]").nth(1), button(found, "Options")];
+    const [whole, ...boxes] = await settled(page, [found, ...parts]);
+    assert.equal(Math.round(whole.height), 50, `${width} px`);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, `${width} px: the page scrolls sideways`);
     // Neither lies on top of the other, and the menu of the row stays in the window
-    const boxes = [];
-    for (const part of [found.getByRole("button", { name }), found.getByText("Outdated"), found.locator("[bitbadge]").nth(1), button(found, "Options")]) {
-      boxes.push(await part.boundingBox());
-    }
     boxes.forEach((box, i) => assert.ok(i === 0 || box.x >= boxes[i - 1].x + boxes[i - 1].width - 1, `${width} px: ${JSON.stringify(boxes)}`));
     assert.ok(boxes.at(-1).x + boxes.at(-1).width <= width, `${width} px: ${JSON.stringify(boxes)}`);
     // With both badges a phone has no room for the whole date
