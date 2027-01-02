@@ -16,6 +16,8 @@ This project is not associated with Vaultwarden, Bitwarden or Bitwarden, Inc.
 |---|---|---|
 | `release` | Scripts that test, build and update the server and the web vault | [Test, build, install and update](release/README.md) |
 | `vwsm` | A command line tool for machines, CI jobs and AI agents | [vwsm](vwsm/README.md) |
+| `github-action` | A GitHub Action that installs `vwsm` and reads secrets | [CI integrations](integrations/README.md#github-actions) |
+| `gitlab-ci` | A GitLab CI template that installs `vwsm` | [CI integrations](integrations/README.md#gitlab-cicd) |
 | `web-vault-tests` | Tests of the web vault in a real browser | [Browser tests](web-vault-tests/README.md) |
 
 ## Repositories
