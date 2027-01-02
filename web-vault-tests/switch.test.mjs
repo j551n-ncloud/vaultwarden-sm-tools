@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { SERVER, machineLogin, request, signUp, vwsm, vwsmAdmin, vwsmAdminResult, vwsmResult } from "./helpers.mjs";
 import { worldTest } from "./connected.mjs";
-import { button, connected as connectedToServer, dialog, eventually, login, main, newPage, open, settled, vaultTests } from "./page.mjs";
+import { button, connected as connectedToServer, dialog, eventually, login, main, newPage, open, settled, toVault, vaultTests } from "./page.mjs";
 
 const SWITCHED = 2291;
 /** A route which only persons can call. To a machine it answers 401, whether the organization is on or not. */
@@ -218,20 +218,6 @@ function watch(page) {
 const OFF = "Secrets Manager is off for this organization";
 const offHeading = (page) => page.getByRole("heading", { level: 1, name: OFF });
 const entryLink = (page) => page.getByRole("link", { name: "Secrets Manager" });
-
-/** A new account first gets asked to add the browser extension, and the vault comes after that. */
-async function toVault(page) {
-  await page.waitForURL(/#\/(vault|setup-extension)/);
-  if (page.url().includes("setup-extension")) {
-    await page.getByRole("button", { name: "Add it later" }).or(page.getByRole("link", { name: "Add it later" })).click();
-    await page.getByRole("link", { name: "Skip to web app" }).click();
-  }
-  await page.waitForURL(/#\/vault/);
-  // A welcome can come after that. Behind it nothing has a role, so every "there is no entry" would pass
-  const welcome = page.getByRole("dialog").getByRole("button", { name: "Skip" });
-  await welcome.waitFor({ timeout: 5_000 }).then(() => welcome.click(), () => {});
-  await page.getByRole("link", { name: "Password Manager" }).first().waitFor();
-}
 
 /** The page "Organization info" of the Admin Console. */
 async function toSettings(page, org) {

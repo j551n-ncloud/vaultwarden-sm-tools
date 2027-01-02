@@ -202,3 +202,17 @@ export async function save(opened) {
   await button(opened, "Save").click();
   await opened.waitFor({ state: "detached" });
 }
+
+/** A new account first gets asked to add the browser extension, and the vault comes after that. */
+export async function toVault(page) {
+  await page.waitForURL(/#\/(vault|setup-extension)/);
+  if (page.url().includes("setup-extension")) {
+    await page.getByRole("button", { name: "Add it later" }).or(page.getByRole("link", { name: "Add it later" })).click();
+    await page.getByRole("link", { name: "Skip to web app" }).click();
+  }
+  await page.waitForURL(/#\/vault/);
+  // A welcome can come after that. Behind it nothing has a role, so every "there is no entry" would pass
+  const welcome = page.getByRole("dialog").getByRole("button", { name: "Skip" });
+  await welcome.waitFor({ timeout: 5_000 }).then(() => welcome.click(), () => {});
+  await page.getByRole("link", { name: "Password Manager" }).first().waitFor();
+}

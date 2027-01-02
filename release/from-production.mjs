@@ -188,7 +188,8 @@ test("the new image on the data of the production image", { timeout: 900_000 }, 
     assert.deepEqual(query("PRAGMA foreign_key_check"), []);
     const used = [org, resting, projectOnly, secretOnly, machineOnly].map(({ id }) => id).sort();
     assert.deepEqual(query("SELECT org_uuid FROM sm_organizations ORDER BY org_uuid"), used.map((id) => ({ org_uuid: id })));
-    for (const table of ["sm_user_access_policies", "sm_group_access_policies"]) {
+    // The image of before knew no entries of members, so the update has nobody to allow
+    for (const table of ["sm_user_access_policies", "sm_group_access_policies", "sm_member_access"]) {
       assert.deepEqual(query(`SELECT count(*) AS n FROM ${table}`), [{ n: 0 }], table);
     }
   });

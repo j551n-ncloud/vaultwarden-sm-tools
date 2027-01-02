@@ -21,6 +21,7 @@ const { signUp } = await import("../web-vault-tests/helpers.mjs");
 
 // The migrations only ours has, the newest first, which is also the order to remove them in
 const MIGRATIONS = [
+  ["20270102120000", "2027-01-02-120000_add_secrets_manager_member_access"],
   ["20270101120000", "2027-01-01-120000_add_secrets_manager_person_access"],
   ["20261231120000", "2026-12-31-120000_add_secrets_manager"],
 ];
