@@ -109,8 +109,14 @@ class Account {
   /** With the Secrets Manager switched on, which a new organization doesn't have. The official server can't. */
   async createOrg(name, { secretsManager = true } = {}) {
     const key = randomBytes(64);
+    // A key pair of its own, as the web vault makes one: its settings page shows the fingerprint of it
+    const pair = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const keys = {
+      publicKey: base64(pair.publicKey.export({ type: "spki", format: "der" })),
+      encryptedPrivateKey: encrypt(key, pair.privateKey.export({ type: "pkcs8", format: "der" })),
+    };
     const { id } = await this.post("api/organizations", {
-      name, billingEmail: this.email, collectionName: encrypt(key, "Default"), key: wrap(this.publicKey, key), planType: 0,
+      name, billingEmail: this.email, collectionName: encrypt(key, "Default"), key: wrap(this.publicKey, key), planType: 0, keys,
     });
     const org = new Org(this, id, name, key);
     this.orgs.push(org);

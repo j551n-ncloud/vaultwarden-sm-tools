@@ -233,6 +233,14 @@ async function toVault(page) {
   await page.getByRole("link", { name: "Password Manager" }).first().waitFor();
 }
 
+/** The page "Organization info" of the Admin Console. */
+async function toSettings(page, org) {
+  const target = `#/organizations/${org.id}/settings/account`;
+  await page.evaluate((hash) => (location.hash = hash), target);
+  await page.waitForURL((url) => url.hash === target);
+  await main(page).getByRole("heading", { name: "Secrets Manager", exact: true }).waitFor();
+}
+
 const olive = await signUp("Olive", { orgs: ["Bakery"], secretsManager: false });
 const [bakery] = olive.orgs;
 
@@ -248,8 +256,12 @@ vaultTests(olive)("an Owner switches on, and off with a question", {}, async (pa
   await eventually(() => bakery.secretsManagerSwitch(), { enabled: true });
   await open(page, bakery, "secrets");
 
+  // The switch is in the settings of the organization, not in the menu of the Secrets Manager
+  assert.equal(await page.getByRole("navigation").getByText("Switch off Secrets Manager").count(), 0);
+  await toSettings(page, bakery);
+
   const question = dialog(page, "Switch off Secrets Manager?");
-  await button(page, "Switch off Secrets Manager").click();
+  await button(main(page), "Switch off Secrets Manager").click();
   assert.match(await question.innerText(), /machine accounts/i);
   assert.match(await question.innerText(), /When you switch it on again, the same access tokens work again\./);
   await button(question, "Cancel").click();
@@ -257,9 +269,20 @@ vaultTests(olive)("an Owner switches on, and off with a question", {}, async (pa
   assert.deepEqual(await bakery.secretsManagerSwitch(), { enabled: true });
   assert.equal(await offHeading(page).count(), 0);
 
-  await button(page, "Switch off Secrets Manager").click();
+  await button(main(page), "Switch off Secrets Manager").click();
   await button(question, "Switch off").click();
+  await eventually(() => bakery.secretsManagerSwitch(), { enabled: false });
+  // The same place switches it on again
+  await button(main(page), "Switch on Secrets Manager").waitFor();
+  await page.evaluate((hash) => (location.hash = hash), `#/sm/${bakery.id}`);
   await offHeading(page).waitFor();
+
+  await toSettings(page, bakery);
+  await button(main(page), "Switch on Secrets Manager").click();
+  await button(main(page), "Switch off Secrets Manager").waitFor();
+  await eventually(() => bakery.secretsManagerSwitch(), { enabled: true });
+  await button(main(page), "Switch off Secrets Manager").click();
+  await button(question, "Switch off").click();
   await eventually(() => bakery.secretsManagerSwitch(), { enabled: false });
 });
 
