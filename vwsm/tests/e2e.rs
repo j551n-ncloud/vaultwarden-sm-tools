@@ -1572,20 +1572,26 @@ fn answers_to_changes_have_no_values() {
     let infra = admin.create_project(org, "infra").unwrap();
     let (_, token) = machine(&admin, org, &infra, false);
     let machine = MachineSession::login(&server(), &token).unwrap();
-    let sealed = encrypt("sealed", &org.key).unwrap();
 
-    for client in [&admin.client, &machine.client] {
-        let assert_no_values = |answer: Value| {
+    // Only a machine account gets a value or note back, and only what that request sent. bws needs that
+    for (client, echoed) in [(&admin.client, false), (&machine.client, true)] {
+        let assert_values = |answer: &Value, value: Option<&str>, note: Option<&str>| {
             assert!(answer["id"].is_string(), "{answer}");
-            assert!(answer.get("value").is_none() && answer.get("note").is_none(), "{answer}");
+            for (field, sent) in [("value", value), ("note", note)] {
+                let sent = sent.filter(|_| echoed);
+                assert_eq!(answer.get(field).and_then(Value::as_str), sent, "{field}: {answer}");
+            }
         };
-        let body = json!({ "key": sealed, "value": sealed, "note": sealed, "projectIds": [infra] });
+        let [value, note, new] = ["sealed", "a note", "new"].map(|text| encrypt(text, &org.key).unwrap());
+        let body = json!({ "key": value, "value": value, "note": note, "projectIds": [infra] });
         let created = client.post(&format!("/api/organizations/{}/secrets", org.id), &body).unwrap();
         let path = format!("/api/secrets/{}", created["id"].as_str().unwrap());
-        assert_no_values(created);
-        assert_no_values(client.put(&path, &json!({ "value": encrypt("new", &org.key).unwrap() })).unwrap());
+        assert_values(&created, Some(&value), Some(&note));
+        assert_values(&client.put(&path, &json!({ "value": new })).unwrap(), Some(&new), None);
         let version = client.get(&format!("{path}/versions")).unwrap()["data"][0]["id"].clone();
-        assert_no_values(client.put(&format!("{path}/versions/restore"), &json!({ "versionId": version })).unwrap());
+        let restored = client.put(&format!("{path}/versions/restore"), &json!({ "versionId": version })).unwrap();
+        // Nobody sends a value with this one, so nobody gets one back
+        assert_values(&restored, None, None);
     }
 }
 
@@ -1787,7 +1793,7 @@ fn a_collection_becomes_connected_secrets() {
     );
     assert_eq!(secrets().len(), 6);
 
-    // A name which the server finds too long: the others are still created
+    // A field name which the server finds too long: the others are still created
     note.save(&note_body(&note, &[(&"n".repeat(900), "refused value"), ("zone", "the zone")]));
     let output = connect(&["--yes"]);
     assert!(!output.status.success());
@@ -1795,6 +1801,7 @@ fn a_collection_becomes_connected_secrets() {
     assert!(printed_out.ends_with("Secrets created: 1. Values left out: 6.\n"), "{printed_out}");
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.starts_with("Error: SERVER_NOTE_NNN") && error.contains(": 400 "), "{error}");
+    assert!(error.contains("The field FieldName is not a valid encrypted string or is too long"), "{error}");
     assert!(error.ends_with("Error: Secrets not created: 1\n"), "{error}");
     assert!(!error.contains("refused value") && !printed_out.contains("the zone"), "{error}");
     assert_eq!(secrets().len(), 7);

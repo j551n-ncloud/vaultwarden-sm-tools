@@ -24,6 +24,8 @@ const literal = (scope, text) => scope.getByText(text, { exact: true }).first().
 
 const owner = await signUp(HTML, { orgs: ["Texts", "Copying"] });
 const [texts, copying] = owner.orgs;
+/** A member is shown with the email, since the name alone could be anybody's. */
+const MEMBER = `${HTML} (${owner.email})`;
 const vaultTest = vaultTests(owner);
 
 vaultTest("names are shown as text in lists, the side menu, the trash and the event log", {}, async (page) => {
@@ -54,7 +56,7 @@ vaultTest("names are shown as text in lists, the side menu, the trash and the ev
   await open(page, texts, "events");
   for (const name of [...all, `trashed ${HTML}`]) await literal(main(page).locator("tbody"), name);
   // The name of the member
-  await eventually(async () => (await rows(main(page)))[0][1], HTML);
+  await eventually(async () => (await rows(main(page)))[0][1], MEMBER);
   await inert(page);
 });
 
@@ -80,7 +82,7 @@ vaultTest("dialogs, questions and toasts show texts as text", {}, async (page) =
 
   await menu(page, main(page), name, "Version history");
   const history = dialog(page, `Version history ${name}`);
-  await eventually(async () => (await rows(history)).map((cells) => cells[1]), [HTML, "-"]);
+  await eventually(async () => (await rows(history)).map((cells) => cells[1]), [MEMBER, "-"]);
   await button(history.locator("tbody tr").nth(1), "Options").click();
   await page.getByRole("menuitem", { name: "Toggle visibility" }).click();
   await literal(history, TEMPLATE);
@@ -202,7 +204,9 @@ worldTest("the sync question and its toasts show texts as text", async ({ page, 
   await question.getByText(`${shownName} (${HTML} {{7*7}})`).waitFor();
   await question.getByText(`${TEMPLATE}⟨U+200B⟩, `).waitFor();
   await button(question, "Toggle visibility").click();
-  await literal(question, `${SCRIPT}\u202e`);
+  // The value has a hidden character, which is written out and not left to turn the text around
+  await literal(question, `${SCRIPT}⟨U+202E⟩`);
+  assert.ok(!(await question.innerText()).includes("\u202e"));
   await literal(question, TEMPLATE);
   await inert(page);
   await button(question, "Later").click();

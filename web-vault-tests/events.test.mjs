@@ -8,12 +8,15 @@ import { button, eventually, field, main, names, open, rows, toast, vaultTests }
 
 const alice = await signUp("Alice", { orgs: ["Who", "Dates", "Pages", "Links", "Changes"] });
 const [who, dates, pages, links, changes] = alice.orgs;
+/** A member is shown with the email too, since everybody chooses their name themselves. */
+const shownAs = (member) => `${member.name} (${member.email})`;
+const ALICE = shownAs(alice);
 const vaultTest = vaultTests(alice);
 
 /** Who, what and on what, the newest first. Also the empty cells: the switch of the organization is on nothing. */
 const events = (page) => main(page).locator("tbody tr").evaluateAll((all) => all.map((row) => [...row.cells].slice(1, 4).map((cell) => cell.innerText.trim())));
 /** The first event of every organization here, since the helpers switch it on. */
-const SWITCHED = ["Alice", "Switched the Secrets Manager on or off", ""];
+const SWITCHED = [ALICE, "Switched the Secrets Manager on or off", ""];
 const actors = (page) => main(page).locator("tbody tr").evaluateAll((all) => all.map((row) => row.querySelector("bit-icon").className.match(/bwi-(wrench|user)/)[1]));
 
 /** As if it had happened some days ago. */
@@ -36,6 +39,7 @@ function daysFromNow(days) {
 vaultTest("who did what, also to what is deleted by now", {}, async (page) => {
   const bob = await signUp("Bob", { orgs: [] });
   await alice.invite(who, bob, 1);
+  const BOB = shownAs(bob);
   await bob.login();
   const project = await who.createProject("infra");
   const machine = await who.createMachine("Ansible", { [project]: "write" });
@@ -49,8 +53,8 @@ vaultTest("who did what, also to what is deleted by now", {}, async (page) => {
   await open(page, who, "events");
   await eventually(async () => (await events(page)).slice(0, 3), [
     // The name of a secret in the trash is still known
-    ["Alice", "Sent secret to trash", "GONE"],
-    ["Bob", "Edited secret", "KEPT"],
+    [ALICE, "Sent secret to trash", "GONE"],
+    [BOB, "Edited secret", "KEPT"],
     ["Ansible", "Accessed secret", "KEPT"],
   ]);
   assert.deepEqual((await actors(page)).slice(0, 3), ["user", "user", "wrench"]);
@@ -63,18 +67,18 @@ vaultTest("who did what, also to what is deleted by now", {}, async (page) => {
   await open(page, who, "events");
   // Without a name, the id is shown
   await eventually(() => events(page), [
-    ["Alice", "Deleted machine account", machine],
-    ["Alice", "Deleted project", project],
-    ["Alice", "Permanently deleted secret", gone],
-    ["Alice", "Sent secret to trash", gone],
-    ["Bob", "Edited secret", "KEPT"],
+    [ALICE, "Deleted machine account", machine],
+    [ALICE, "Deleted project", project],
+    [ALICE, "Permanently deleted secret", gone],
+    [ALICE, "Sent secret to trash", gone],
+    [BOB, "Edited secret", "KEPT"],
     [machine, "Accessed secret", "KEPT"],
-    ["Alice", "Created secret", gone],
-    ["Alice", "Created secret", "KEPT"],
-    ["Alice", "Created access token of machine account", machine],
-    ["Alice", "Changed access of machine account", machine],
-    ["Alice", "Created machine account", machine],
-    ["Alice", "Created project", project],
+    [ALICE, "Created secret", gone],
+    [ALICE, "Created secret", "KEPT"],
+    [ALICE, "Created access token of machine account", machine],
+    [ALICE, "Changed access of machine account", machine],
+    [ALICE, "Created machine account", machine],
+    [ALICE, "Created project", project],
     SWITCHED,
   ]);
 });

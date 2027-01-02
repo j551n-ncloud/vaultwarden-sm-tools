@@ -61,10 +61,11 @@ test("1000 characters are more than the server takes, and what was typed stays",
   const nora = await signUp("Nora", { orgs: ["Homelab"] });
   const [org] = nora.orgs;
   const page = await windowOf(context, nora, DESKTOP);
-  for (const [path, add, title, label, more] of [
-    ["secrets", "New secret", "New secret", "Name", "Value"],
-    ["projects", "New project", "New project", "Name"],
-    ["machine-accounts", "Add machine account", "Add machine account", "Machine account name"],
+  // What the server calls the field which it finds too long
+  for (const [path, add, title, label, refused, more] of [
+    ["secrets", "New secret", "New secret", "Name", "Key", "Value"],
+    ["projects", "New project", "New project", "Name", "Name"],
+    ["machine-accounts", "Add machine account", "Add machine account", "Machine account name", "Name"],
   ]) {
     await open(page, org, path);
     await button(main(page), add).first().click();
@@ -72,7 +73,10 @@ test("1000 characters are more than the server takes, and what was typed stays",
     await field(opened, label).fill(long("x", 1000));
     if (more) await field(opened, more).fill("value");
     await button(opened, "Save").click();
-    await page.locator("bit-toast").getByText(/is not a valid encrypted string or is too long/).first().waitFor();
+    await toast(page, `The field ${refused} is too long. The server allows 1000 encrypted characters (SM_MAX_NAME_LENGTH)`);
+    // Otherwise this message would also count for the next dialog
+    await page.getByTestId("bit-toast-close").dispatchEvent("click");
+    await page.locator("bit-toast").waitFor({ state: "detached" });
     assert.equal(await field(opened, label).inputValue(), long("x", 1000));
     await fits(page, opened, title);
     await button(opened, "Cancel").click();
