@@ -1,6 +1,7 @@
 //! The calls to the server. Everything is encrypted before it is sent and decrypted after it is received.
 
 use std::{
+    collections::HashSet,
     io::IsTerminal,
     net::{Ipv4Addr, Ipv6Addr},
     num::NonZeroU32,
@@ -24,6 +25,7 @@ use crate::{
     certificate, collection, names, settings,
     state::{Session, Store},
     token::{AccessToken, Seed},
+    transfer,
 };
 
 /// The Bitwarden client version the server asks for at login. V2 encryption, which we don't support, starts at 2026.10.1,
@@ -518,6 +520,34 @@ fn is_stored(secret: &Value, org_key: &SymmetricCryptoKey, value: &str) -> bool 
     stored.len() == value.len() && std::hint::black_box(difference) == 0
 }
 
+/// The file of an export, and the ids of what a person has to know about.
+#[derive(Default)]
+pub struct Export {
+    pub file: Value,
+    /// Not in the file, since their names can't be decrypted
+    pub unreadable_projects: Vec<String>,
+    /// Not in the file
+    pub unreadable_secrets: Vec<String>,
+    /// In the file without the change of their vault entry
+    pub outdated: Vec<String>,
+    /// In the file, but an import refuses an empty value
+    pub empty: Vec<String>,
+}
+
+pub struct ImportPlan {
+    /// For each project of the file, the id of the one with its name which is there
+    pub reused: Vec<Option<String>>,
+    /// Secrets of the file whose name is there already, in the same project
+    pub existing: usize,
+}
+
+/// What an import created.
+#[derive(Default)]
+pub struct Imported {
+    pub projects: usize,
+    pub secrets: usize,
+}
+
 pub struct Org {
     pub id: String,
     pub name: String,
@@ -585,6 +615,134 @@ impl UserSession {
 
     pub fn org(&self, id: &str) -> Result<&Org> {
         self.orgs.iter().find(|org| org.id == id).ok_or_else(|| anyhow!("You are not in that organization"))
+    }
+
+    /// For what the server would also give a member, as far as the member has access.
+    pub fn check_owner_or_admin(&self, org: &Org) -> Result<()> {
+        let profile = self.client.get("/api/accounts/profile")?;
+        let mut all = profile["organizations"].as_array().into_iter().flatten();
+        // 0 is an Owner, 1 an Admin
+        if !all.any(|own| own["id"] == org.id.as_str() && matches!(own["type"].as_u64(), Some(0 | 1))) {
+            bail!("Only an Owner or Admin of the organization can do this")
+        }
+        Ok(())
+    }
+
+    /// All projects, and all secrets which are not in the trash. Each read of a value is an event, like any other.
+    pub fn export(&self, org: &Org) -> Result<Export> {
+        let mut export = Export::default();
+        let mut projects = Vec::new();
+        let mut exported = HashSet::new();
+        for (id, name) in self.projects(org)? {
+            match name {
+                Some(name) => {
+                    projects.push(json!({ "id": id, "name": name }));
+                    exported.insert(id);
+                }
+                None => export.unreadable_projects.push(id),
+            }
+        }
+        let ids = self.secrets(org)?.iter().map(|s| Ok(text(s, "id")?.to_owned())).collect::<Result<Vec<_>>>()?;
+        let mut secrets = Vec::new();
+        // What the server accepts at once
+        for chunk in ids.chunks(500) {
+            let answer = self.client.post("/api/secrets/get-by-ids", &json!({ "ids": chunk }))?;
+            for json in data(&answer)? {
+                let id = text(json, "id")?;
+                // Without it the value would be missing in the file, and nobody would know
+                if !json["value"].is_string() {
+                    bail!("The answer for the secret {id} has no value")
+                }
+                let Ok(secret) = Secret::from_json(json, &org.key) else {
+                    export.unreadable_secrets.push(id.to_owned());
+                    continue;
+                };
+                let value = secret.value.unwrap_or_default();
+                if secret.outdated {
+                    export.outdated.push(secret.id.clone());
+                }
+                if value.is_empty() {
+                    export.empty.push(secret.id.clone());
+                }
+                let project = secret.project.filter(|project| exported.contains(project));
+                secrets.push(json!({
+                    "key": secret.name,
+                    "value": value,
+                    "note": secret.note.unwrap_or_default(),
+                    "id": secret.id,
+                    "projectIds": project.into_iter().collect::<Vec<_>>(),
+                }));
+            }
+        }
+        export.file = json!({ "projects": projects, "secrets": secrets });
+        Ok(export)
+    }
+
+    /// What an import of this file would do. Nothing is written.
+    pub fn plan_import(&self, org: &Org, file: &transfer::File) -> Result<ImportPlan> {
+        // A project of the file with the name of one which is there goes into that one
+        let there = self.projects(org)?;
+        let reused = file
+            .projects
+            .iter()
+            .map(|project| collection::named("project", &project.name, &there))
+            .collect::<Result<Vec<_>>>()?;
+        let secrets = list_secrets(&self.client, org, None)?.secrets;
+        let names: HashSet<_> = secrets.iter().map(|s| (s.project.as_deref(), s.name.as_str())).collect();
+        let existing = file
+            .secrets
+            .iter()
+            .filter(|secret| match secret.project {
+                Some(at) => reused[at].as_deref().is_some_and(|id| names.contains(&(Some(id), &*secret.name))),
+                None => names.contains(&(None, &*secret.name)),
+            })
+            .count();
+        Ok(ImportPlan {
+            reused,
+            existing,
+        })
+    }
+
+    /// Creates the projects which are not reused, then all secrets. Stops at the first failure, and takes nothing back.
+    /// `created` is called with the id and name of each new project.
+    pub fn import(
+        &self,
+        org: &Org,
+        file: &transfer::File,
+        plan: &ImportPlan,
+        mut created: impl FnMut(&str, &str),
+    ) -> Result<Imported> {
+        let mut done = Imported::default();
+        let stopped = |what: &str, at: usize, name: &str, done: &Imported| {
+            format!(
+                "The import stopped at {}. Projects created: {}. Secrets created: {}. Nothing is taken back",
+                transfer::described(what, at, Some(name)),
+                done.projects,
+                done.secrets
+            )
+        };
+        let mut ids = plan.reused.clone();
+        // By name, so that a project comes before those inside it, which take over its machine accounts
+        let mut new: Vec<usize> = (0..ids.len()).filter(|&at| ids[at].is_none()).collect();
+        new.sort_by_key(|&at| file.projects[at].name.trim_matches('/'));
+        for at in new {
+            let name = &file.projects[at].name;
+            let id = self.create_project(org, name).with_context(|| stopped("project", at, name, &done))?;
+            done.projects += 1;
+            created(&id, name);
+            ids[at] = Some(id);
+        }
+        for (at, secret) in file.secrets.iter().enumerate() {
+            let project = secret.project.and_then(|project| ids[project].as_deref());
+            secret_body(org, project, &secret.name, &secret.value)
+                .and_then(|mut body| {
+                    body["note"] = encrypt(&secret.note, &org.key)?.into();
+                    post_secret(&self.client, org, body)
+                })
+                .with_context(|| stopped("secret", at, &secret.name, &done))?;
+            done.secrets += 1;
+        }
+        Ok(done)
     }
 
     /// Switches the Secrets Manager of the organization on or off, which only an Owner can. Nothing is deleted.
@@ -2117,6 +2275,40 @@ mod tests {
             "groupGrantedPolicies": list("groupId", groups),
             "accessVersion": version,
         })
+    }
+
+    #[test]
+    fn an_import_which_fails_on_the_way_stops_and_says_what_was_created() {
+        let org = org();
+        let (client, server) = answers(vec![
+            http("200 OK", "", &json!({ "id": "new" })),
+            http("200 OK", "", &json!({ "id": "first" })),
+            http("400 Bad Request", "", &json!({ "message": "No more room" })),
+        ]);
+        let file = transfer::check(
+            br#"{"projects":[{"id":"1","name":"web"},{"id":"2","name":"old"}],"secrets":[
+                {"key":"A","value":"NEVER-SHOWN","projectIds":["2"]},
+                {"key":"B","value":"NEVER-SHOWN","projectIds":["1"]},
+                {"key":"C","value":"NEVER-SHOWN"}]}"#,
+        )
+        .unwrap();
+        let plan = ImportPlan {
+            reused: vec![None, Some("there".to_owned())],
+            existing: 0,
+        };
+        let mut created = Vec::new();
+        let error =
+            user(client).import(&org, &file, &plan, |id, name| created.push(format!("{id} {name}"))).err().unwrap();
+        assert_eq!(
+            format!("{error:#}"),
+            "The import stopped at secret 2 (B). Projects created: 1. Secrets created: 1. Nothing is taken back: \
+             /api/organizations/org/secrets: 400 No more room"
+        );
+        assert_eq!(created, ["new web"]);
+        // Nothing after the failure, and the existing project is not created again
+        let sent = server.join().unwrap();
+        assert_eq!(sent[1].1["projectIds"], json!(["there"]));
+        assert_eq!(sent[2].1["projectIds"], json!(["new"]));
     }
 
     #[test]

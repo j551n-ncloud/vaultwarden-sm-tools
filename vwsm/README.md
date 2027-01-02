@@ -129,6 +129,52 @@ The command deletes only the secrets that it shows. If a person changes one of t
 The tool sends 500 secrets in each request.
 If a later request fails, the error shows how many secrets are deleted already.
 
+### Export and import
+
+The export file has the format that Bitwarden documents for its Secrets Manager.
+It contains the projects and the secrets that are not in the trash.
+It does not contain machine accounts, access tokens, access entries, old versions or connections to vault entries.
+Only an Owner or Admin can use these commands.
+
+#### Export
+
+WARNING: The file contains every value in clear text. Anyone who reads the file has all secrets.
+
+1. Run `vwsm admin export <org> --output secrets.json`.
+2. Read the warnings.
+3. Delete the file when you do not need it.
+
+The tool creates the file so that only your user can read it. It never replaces a file.
+Without `--output`, the tool writes to stdout. It refuses this if stdout is a terminal.
+Each read of a value is an event in the event log.
+
+| Warning | Meaning |
+|---|---|
+| `skipped the project` or `skipped the secret` | The tool cannot decrypt it. It is not in the file. |
+| `may be outdated` | The vault entry was changed. The file has the value that the secret stores. |
+| `has an empty value` | The file contains the secret, but an import refuses the file. |
+
+#### Import
+
+1. Run `vwsm admin import <org> secrets.json`.
+2. Read the numbers that the tool shows.
+3. Type `yes`.
+
+The tool checks the whole file before it writes anything.
+A project with the name of an existing project is not created again. Its secrets go into the existing project.
+The tool always creates new secrets, also if a secret with the same name exists.
+A new project inside another project takes over its machine accounts. See [Projects inside projects](#projects-inside-projects).
+
+To read the file from stdin, use `-` as the file and add `--yes`.
+Without a terminal, add `--yes`.
+
+The tool accepts these lengths, in bytes: 687 for a name, 26,191 for a value and 7,439 for a note.
+These are the limits of a server with default settings.
+
+CAUTION: If a write fails, the import stops. The tool does not remove what it created.
+The error shows the entry that failed and how many projects and secrets the tool created.
+A second import creates these secrets again. Move the first ones to the trash before you repeat the import.
+
 ### Access for members and groups
 
 An Owner or Admin gives a member or a group access to one project.
@@ -221,7 +267,7 @@ CAUTION: The tool does not find letters from different alphabets that look the s
 
 A member has access to the projects of their access entries only.
 A member cannot create, rename or delete projects.
-A member cannot give access. A member cannot connect secrets.
+A member cannot give access. A member cannot connect secrets. A member cannot export or import.
 
 | Command | What a member needs |
 |---|---|

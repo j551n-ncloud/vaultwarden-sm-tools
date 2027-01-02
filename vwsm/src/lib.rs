@@ -6,4 +6,5 @@ pub mod names;
 mod settings;
 pub mod state;
 pub mod token;
+pub mod transfer;
 pub mod value;

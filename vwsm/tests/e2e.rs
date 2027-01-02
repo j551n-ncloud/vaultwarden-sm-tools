@@ -48,7 +48,7 @@ use sha1::Sha1;
 use uuid::Uuid;
 use vwsm::{
     api::{
-        Client, MachineSession, Org, UserSession, create_secret, decrypt, delete_secret, edit_secret, encrypt,
+        Client, Grantee, MachineSession, Org, UserSession, create_secret, decrypt, delete_secret, edit_secret, encrypt,
         get_secret, list_projects, list_secrets, list_versions, restore_version,
     },
     token::{AccessToken, Seed},
@@ -2546,4 +2546,255 @@ fn person_access_is_given_listed_and_taken() {
     let output = vwsm_admin(&member_email, &["give-access", &org.id, &project, "--member", &member_email]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(listed(), "");
+}
+
+/// The export on stdout, which is a pipe here.
+#[track_caller]
+fn exported(email: &str, org: &Org) -> Value {
+    serde_json::from_str(&stdout(&vwsm_admin(email, &["export", &org.id]))).unwrap()
+}
+
+/// What an import has to bring over: the names of the projects, and each secret with the name of its project.
+fn without_ids(file: &Value) -> (Vec<String>, Vec<[String; 4]>) {
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let list = |name: &str| file[name].as_array().unwrap();
+    let mut projects: Vec<String> = list("projects").iter().map(|project| text(&project["name"])).collect();
+    projects.sort();
+    let mut secrets: Vec<[String; 4]> = list("secrets")
+        .iter()
+        .map(|secret| {
+            let project = list("projects").iter().find(|project| project["id"] == secret["projectIds"][0]);
+            let project = project.map(|project| text(&project["name"])).unwrap_or_default();
+            [text(&secret["key"]), text(&secret["value"]), text(&secret["note"]), project]
+        })
+        .collect();
+    secrets.sort();
+    (projects, secrets)
+}
+
+/// A file in the folder of the tests, which is not there yet.
+fn new_path(name: &str) -> String {
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}.json", Uuid::new_v4()));
+    path.to_str().unwrap().to_owned()
+}
+
+fn written(name: &str, file: &Value) -> String {
+    let path = new_path(name);
+    std::fs::write(&path, file.to_string()).unwrap();
+    path
+}
+
+#[track_caller]
+fn refusal(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty(), "{}", String::from_utf8_lossy(&output.stdout));
+    String::from_utf8(output.stderr.clone()).unwrap()
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn an_export_is_imported_into_another_organization() {
+    let (email, admin) = sign_up("iris");
+    let (other_email, other) = sign_up("ivan");
+    let (org, target) = (&admin.orgs[0], &other.orgs[0]);
+
+    let web = admin.create_project(org, "web").unwrap();
+    let inside = admin.create_project(org, "web/db ü").unwrap();
+    admin.create_project(org, "empty").unwrap();
+    let value = "EXPORT-MARKER line one\nline two € \"quoted\"";
+    create_secret(&admin.client, org, Some(&web), "MULTI", value).unwrap();
+    let noted = create_secret(&admin.client, org, Some(&inside), "NOTED", "EXPORT-MARKER-2").unwrap();
+    admin
+        .client
+        .put(&format!("/api/secrets/{noted}"), &json!({ "note": encrypt("a note", &org.key).unwrap() }))
+        .unwrap();
+    create_secret(&admin.client, org, None, "LOOSE", "EXPORT-MARKER-3").unwrap();
+    let trashed = create_secret(&admin.client, org, Some(&web), "TRASHED", "EXPORT-MARKER-4").unwrap();
+    delete_secret(&admin.client, &id(&trashed)).unwrap();
+
+    let path = new_path("export");
+    let output = vwsm_admin(&email, &["export", &org.id, "--output", &path]);
+    assert_eq!(stdout(&output), "");
+    assert!(output.stderr.is_empty(), "{}", String::from_utf8_lossy(&output.stderr));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let file: Value = serde_json::from_str(&text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    // With the ids they have, and without the trash
+    let ids: Vec<&str> = file["secrets"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&noted.as_str()) && !ids.contains(&trashed.as_str()) && ids.len() == 3, "{ids:?}");
+    assert!(file["projects"].as_array().unwrap().iter().any(|project| project["id"] == web.as_str()));
+    let expected = without_ids(&file);
+    assert_eq!(expected.0, ["empty", "web", "web/db ü"]);
+    assert_eq!(
+        expected.1,
+        [
+            ["LOOSE", "EXPORT-MARKER-3", "", ""],
+            ["MULTI", value, "", "web"],
+            ["NOTED", "EXPORT-MARKER-2", "a note", "web/db ü"],
+        ]
+    );
+
+    // Never over a file, also not over the export itself
+    let output = vwsm_admin(&email, &["export", &org.id, "--output", &path]);
+    assert!(refusal(&output).contains("exists already, and it is not replaced"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+
+    // Without a terminal there is no question, and nothing is created without --yes
+    let output = vwsm_admin(&other_email, &["import", &target.id, &path]);
+    let shown = refusal(&output);
+    assert!(shown.contains("This creates 3 projects and 3 secrets.") && shown.contains("use --yes"), "{shown}");
+    assert!(!shown.contains("EXPORT-MARKER"), "{shown}");
+    assert_eq!(without_ids(&exported(&other_email, target)), (Vec::new(), Vec::new()));
+
+    let output = vwsm_admin(&other_email, &["import", &target.id, &path, "--yes"]);
+    assert_eq!(stdout(&output), "Projects created: 3. Secrets created: 3.\n");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("EXPORT-MARKER"));
+    let again = exported(&other_email, target);
+    assert_eq!(without_ids(&again), expected);
+    assert_ne!(again["secrets"][0]["id"], file["secrets"][0]["id"]);
+
+    // Once more: the projects are reused, the secrets are new ones with the same names
+    let output = vwsm_admin(&other_email, &["import", &target.id, &path, "--yes"]);
+    assert_eq!(stdout(&output), "Projects created: 0. Secrets created: 3.\n");
+    let shown = String::from_utf8(output.stderr).unwrap();
+    assert!(shown.contains("This creates 0 projects and 3 secrets."), "{shown}");
+    assert!(shown.contains("reused: 3."), "{shown}");
+    assert!(shown.contains("in the same project: 3."), "{shown}");
+    let (projects, secrets) = without_ids(&exported(&other_email, target));
+    assert_eq!(projects, expected.0);
+    let twice: Vec<_> = expected.1.iter().flat_map(|secret| [secret.clone(), secret.clone()]).collect();
+    assert_eq!(secrets, twice);
+}
+
+#[test]
+#[ignore = "needs a server"]
+fn a_file_is_imported_from_stdin_and_a_refused_one_writes_nothing() {
+    let (email, admin) = sign_up("jana");
+    let org = &admin.orgs[0];
+    let nothing = (Vec::new(), Vec::new());
+    let project = json!({ "id": "p", "name": "web" });
+    let secret = json!({ "key": "TOKEN", "value": "STDIN-MARKER", "projectIds": ["p"] });
+
+    // The last entry is wrong, so not even the project before it is created
+    let bad = json!({ "projects": [project], "secrets": [secret, { "key": "EMPTY", "value": "" }] });
+    let output = vwsm_admin(&email, &["import", &org.id, &written("bad", &bad), "--yes"]);
+    assert_eq!(
+        refusal(&output),
+        "Error: Nothing was created, the file was refused: secret 2 (EMPTY): the value is missing or empty\n"
+    );
+    assert_eq!(without_ids(&exported(&email, org)), nothing);
+
+    let file = json!({ "projects": [project], "secrets": [secret] }).to_string();
+    let import = |args: &[&str]| {
+        let mut command = vwsm_command();
+        command.args(["admin", "import", &org.id, "-"]).args(args);
+        run_vwsm_with_input(command, &email, &file)
+    };
+    assert_eq!(refusal(&import(&[])), "Error: Nothing was created: with the file from stdin, use --yes\n");
+    assert_eq!(without_ids(&exported(&email, org)), nothing);
+    assert_eq!(stdout(&import(&["--yes"])), "Projects created: 1. Secrets created: 1.\n");
+    let secrets = without_ids(&exported(&email, org)).1;
+    assert_eq!(secrets, [["TOKEN", "STDIN-MARKER", "", "web"]]);
+
+    // A new project inside one which is there takes over its machine accounts, like with create-project
+    let web = admin.projects(org).unwrap().remove(0).0;
+    let machine = admin.create_machine(org, "ci", &[(&web, false)]).unwrap();
+    let inside = json!({ "projects": [{ "id": "p", "name": "web/new" }], "secrets": [] });
+    let output = vwsm_admin(&email, &["import", &org.id, &written("inside", &inside), "--yes"]);
+    assert_eq!(
+        stdout(&output),
+        "Machine accounts with access to web/new: ci\nProjects created: 1. Secrets created: 0.\n"
+    );
+    assert_eq!(access(&admin, org, &machine).len(), 2);
+}
+
+/// Like [`vwsm_admin`], with something on stdin.
+fn run_vwsm_with_input(mut command: Command, email: &str, input: &str) -> Output {
+    let mut child = command
+        .env("VWSM_SERVER", server())
+        .env("VWSM_EMAIL", email)
+        .env("VWSM_PASSWORD", PASSWORD)
+        .env_remove("VWSM_TOTP")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // It may refuse before it reads
+    let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+#[ignore = "needs a server with access for members and groups"]
+fn a_member_can_neither_export_nor_import() {
+    let (_, admin) = sign_up("kira");
+    let (member_email, _) = sign_up("kurt");
+    let org = &admin.orgs[0];
+    let project = admin.create_project(org, "web").unwrap();
+    create_secret(&admin.client, org, Some(&project), "TOKEN", "MEMBER-MARKER").unwrap();
+    add_member(&admin, org, &member_email, 2, || {});
+    // With write access to a project, the server would give and take all of this
+    admin.set_access(org, &project, Grantee::Member(&member_email), Some(true)).unwrap();
+
+    let path = new_path("member");
+    let file = json!({ "projects": [{ "id": "p", "name": "web" }], "secrets": [] });
+    let file = written("member-import", &file);
+    for args in
+        [vec!["export", &org.id], vec!["export", &org.id, "--output", &path], vec!["import", &org.id, &file, "--yes"]]
+    {
+        let output = vwsm_admin(&member_email, &args);
+        assert_eq!(refusal(&output), "Error: Only an Owner or Admin of the organization can do this\n");
+    }
+    assert!(!Path::new(&path).exists());
+}
+
+/// Runs the command on a real terminal, and prints what the terminal showed and the status.
+#[cfg(unix)]
+const ON_A_TERMINAL: &str = r#"
+import os, pty, sys, signal
+signal.alarm(30)
+pid, terminal = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+shown = b""
+while True:
+    try:
+        read = os.read(terminal, 1024)
+    except OSError:
+        break
+    if not read:
+        break
+    shown += read
+sys.stdout.buffer.write(shown)
+print("status", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+"#;
+
+/// Refused before the password, so no server is needed.
+#[cfg(unix)]
+#[test]
+fn an_export_goes_neither_to_a_terminal_nor_over_a_file() {
+    let org = Uuid::new_v4().to_string();
+    let path = written("there", &json!("kept"));
+    let cases: [(&[&str], &str); 2] =
+        [(&[], "stdout is a terminal"), (&["--output", &path], "exists already, and it is not replaced")];
+    for (args, expected) in cases {
+        let output = at_home("python3", &test_home("home"))
+            .args(["-I", "-c", ON_A_TERMINAL, env!("CARGO_BIN_EXE_vwsm"), "admin", "export", &org])
+            .args(args)
+            .env("VWSM_SERVER", "http://127.0.0.1:1")
+            .env("VWSM_EMAIL", "admin@example.com")
+            .env_remove("VWSM_PASSWORD")
+            .output()
+            .unwrap();
+        let shown = stdout(&output);
+        assert!(shown.contains(expected) && shown.contains("status 1"), "{shown:?}");
+        assert!(!shown.contains("Master password"), "{shown:?}");
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "\"kept\"");
 }
