@@ -37,6 +37,7 @@ const docker = (...args) => execFileSync("docker", args, { encoding: "utf8", std
 async function start(image) {
   const settings = {
     DOMAIN: server, SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", ORG_GROUPS_ENABLED: "true", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
+    SM_LOGIN_RATELIMIT_MAX_BURST: "1000", SM_LOGIN_RATELIMIT_SECONDS: "1",
     UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
   };
   const env = Object.entries(settings).flatMap(([name, value]) => ["-e", `${name}=${value}`]);

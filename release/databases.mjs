@@ -158,6 +158,7 @@ function database(image, port) {
     const settings = {
       DATABASE_URL: url(db), ORG_GROUPS_ENABLED: "true",
       DOMAIN: server, SIGNUPS_ALLOWED: "true", ORG_EVENTS_ENABLED: "true", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
+      SM_LOGIN_RATELIMIT_MAX_BURST: "1000", SM_LOGIN_RATELIMIT_SECONDS: "1",
       UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
     };
     const user = `${process.getuid()}:${process.getgid()}`;
@@ -364,6 +365,7 @@ async function off(account, org, server) {
     "post /organizations/<org_id>/secrets": { key: sealed, value: sealed, note: sealed, projectIds: [] },
     "put /secrets/<secret_id>": { value: sealed },
     "post /secrets/delete": [id],
+    "post /secrets/get-by-ids": { ids: [id] },
     "post /secrets/<org_id>/trash/restore": [id],
     "post /secrets/<org_id>/trash/empty": [{ id, revisionDate: new Date().toISOString() }],
     "put /secrets/<secret_id>/versions/restore": { versionId: id },

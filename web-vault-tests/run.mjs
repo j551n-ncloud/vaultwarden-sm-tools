@@ -32,6 +32,7 @@ const settings = {
   // For a member who may read the event logs and is no Admin
   EXPERIMENTAL_CUSTOM_ROLES: "true",
   DISABLE_ICON_DOWNLOAD: "true", ICON_SERVICE: "internal", LOGIN_RATELIMIT_MAX_BURST: "1000", LOGIN_RATELIMIT_SECONDS: "1",
+  SM_LOGIN_RATELIMIT_MAX_BURST: "1000", SM_LOGIN_RATELIMIT_SECONDS: "1",
   UNAUTHENTICATED_RATELIMIT_MAX_BURST: "1000", UNAUTHENTICATED_RATELIMIT_SECONDS: "1",
 };
 const stdio = ["ignore", "pipe", "pipe"];
