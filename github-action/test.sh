@@ -89,6 +89,8 @@ run "
 	KEY_FILE = $id2  "
 check "two secrets are read" test "$status" = 0
 check "the file for GITHUB_ENV can be read" read_env
+# The names are the ones of this test, so ls is enough
+# shellcheck disable=SC2012
 check "only the two names are written" test "$(ls "$work/got" | tr '\n' ' ')" = "KEY_FILE PASSWORD "
 check "special characters arrive unchanged" cmp -s "$work/got/PASSWORD" "$work/values/$id1"
 check "several lines arrive unchanged" cmp -s "$work/got/KEY_FILE" "$work/values/$id2"
@@ -176,6 +178,8 @@ case "$1" in
   *) echo program >"$out" ;;
 esac
 FAKE
+# The text is a script of its own, nothing of it expands here
+# shellcheck disable=SC2016
 printf '#!/bin/sh\nif [ "$1" = -s ]; then echo "${FAKE_OS:-Linux}"; else echo "${FAKE_ARCH:-x86_64}"; fi\n' >"$work/bin/uname"
 chmod +x "$work/bin/curl" "$work/bin/uname"
 
