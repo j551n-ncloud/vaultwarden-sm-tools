@@ -604,6 +604,11 @@ async function withSecrets(t, db, client) {
         own[member] = { project, secret: await homelab.createSecret(project, member.toUpperCase(), `for ${member}`) };
       }
       const { ben, cara, dan, erin, fred } = members;
+      // The official image knows no check box for the Secrets Manager, so who was invited there starts without it
+      for (const member of [ben, cara, dan, erin, fred]) {
+        assert.equal(await homelab.allowed(member.id), false, "allowed without the box");
+        await homelab.allow(member.id, true);
+      }
       await homelab.giveAccess(own.ben.project, { member: ben.id }, "write");
       await homelab.giveAccess(own.cara.project, { group: leaves });
       await homelab.giveAccess(own.dan.project, { member: dan.id }, "write");

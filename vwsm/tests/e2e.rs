@@ -417,7 +417,10 @@ fn machines_and_agents() {
 /// Invites a user with this role and confirms them, with `invited` run in between. Returns the id of the member.
 fn add_member(owner: &UserSession, org: &Org, email: &str, role: u8, invited: impl FnOnce()) -> String {
     let users = format!("/api/organizations/{}/users", org.id);
-    owner.client.post(&format!("{users}/invite"), &json!({ "emails": [email], "type": role })).unwrap();
+    owner
+        .client
+        .post(&format!("{users}/invite"), &json!({ "emails": [email], "type": role, "accessSecretsManager": true }))
+        .unwrap();
     invited();
     let members = owner.client.get(&users).unwrap();
     let member = members["data"].as_array().unwrap().iter().find(|member| member["email"] == email).unwrap();

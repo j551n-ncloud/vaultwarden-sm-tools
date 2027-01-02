@@ -271,6 +271,11 @@ test("To our version and back again", async (t) => {
       const project = await homelab.createProject(name);
       own[name] = { project, secret: await homelab.createSecret(project, name.toUpperCase(), `for ${name}`) };
     }
+    // The official image knows no check box for the Secrets Manager, so who was invited there starts without it
+    for (const member of [ben, cara, dan, erin, fred]) {
+      assert.equal(await homelab.allowed(member.id), false, "allowed without the box");
+      await homelab.allow(member.id, true);
+    }
     await homelab.giveAccess(own.ben.project, { member: ben.id }, "write");
     await homelab.giveAccess(own.cara.project, { group: leaves });
     await homelab.giveAccess(own.dan.project, { member: dan.id });
@@ -427,14 +432,14 @@ test("To our version and back again", async (t) => {
 
   await step("The command of the README removes the tables of our version", async () => {
     const official = Object.entries(withoutMigration(rows()));
-    // As the README says: the two files under these names next to the data folder, and then the command itself
+    // As the README says: the three files under these names next to the data folder, and then the command itself
     const work = mkdtempSync(join(folder, "remove-"));
     cpSync(data, join(work, "data"), { recursive: true });
-    for (const [[, name], file] of [[MIGRATIONS[0], "down-access.sql"], [MIGRATIONS[1], "down.sql"]]) {
+    for (const [[, name], file] of [[MIGRATIONS[0], "down-member.sql"], [MIGRATIONS[1], "down-access.sql"], [MIGRATIONS[2], "down.sql"]]) {
       cpSync(join(serverRepo, "migrations/sqlite", name, "down.sql"), join(work, file));
     }
     const readme = readFileSync(join(import.meta.dirname, "README.md"), "utf8");
-    const [, command] = readme.match(/```sh\n(\s*test -s down-access\.sql[^`]*?)```/);
+    const [, command] = readme.match(/```sh\n(\s*test -s down-member\.sql[^`]*?sqlite3[^`]*?)```/);
     execFileSync("sh", ["-c", command], { cwd: work, stdio: ["ignore", "pipe", "pipe"] });
     data = join(work, "data");
     assert.deepEqual(query("SELECT name FROM sqlite_master WHERE name LIKE 'sm\\_%' ESCAPE '\\'"), []);

@@ -293,8 +293,9 @@ class Org {
   /** The check box "can access Secrets Manager" of a member. The role and the groups of the member stay. */
   async allow(memberId, allowed) {
     const path = `api/organizations/${this.id}/users/${memberId}`;
-    const { type, groups } = await this.owner.get(`${path}?includeGroups=true`);
-    await this.owner.put(path, { type, collections: [], groups, permissions: {}, accessSecretsManager: allowed });
+    // The collections stay too, so that nothing of the password manager changes
+    const { type, groups, collections, permissions } = await this.owner.get(`${path}?includeGroups=true`);
+    await this.owner.put(path, { type, collections: collections ?? [], groups, permissions: permissions ?? {}, accessSecretsManager: allowed });
   }
 
   /** What the member list says about a member: whether the check box is set. */
